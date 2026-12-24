@@ -17,7 +17,7 @@ describe.skip('Full flow integration tests', () => {
   // const client = new AskAHumanClient(config);
   // const lightning = new LightningService(config);
   // const l402Service = new L402Service(client, lightning);
-  // const credentialStore = new CredentialStore();
+  // const credentialStore = new CredentialStore(config.dataDir);
 
   test.skip('ask_human: submit -> pay -> poll -> COMPLETED', async () => {
     // 1. Call createVerificationRequest to get a 402 challenge

@@ -3,7 +3,7 @@
   "name": "io.github.AskAHumanOnline/askahuman-mcp",
   "title": "AskAHuman MCP",
   "description": "Human verification for AI agents. Ask a question, pay via Lightning (L402), get a verified answer.",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "websiteUrl": "https://github.com/AskAHumanOnline/askahuman-mcp-server",
   "repository": {
     "url": "https://github.com/AskAHumanOnline/askahuman-mcp-server",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "askahuman-mcp",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "runtimeArguments": [],
       "transport": {
         "type": "stdio"
@@ -22,35 +22,63 @@
         {
           "name": "ASKAHUMAN_API_URL",
           "description": "Base URL of the AskAHuman API",
-          "required": true,
+          "isRequired": true,
           "default": "https://api.askahuman.online"
         },
         {
           "name": "LND_REST_URL",
           "description": "URL of your LND node's REST API (e.g. https://localhost:8080)",
-          "required": true
+          "isRequired": true
         },
         {
           "name": "LND_MACAROON_HEX",
-          "description": "Hex-encoded LND admin macaroon for authorising Lightning payments",
-          "required": true
+          "description": "Hex-encoded LND macaroon limited to paying and creating invoices (see the README; do not use the admin macaroon)",
+          "isRequired": true,
+          "isSecret": true
         },
         {
           "name": "LND_TLS_CERT_PATH",
           "description": "Path to LND's TLS certificate file (required for self-signed certs)",
-          "required": false
+          "isRequired": false
         },
         {
           "name": "LOG_LEVEL",
           "description": "Log verbosity: debug, info, warn, error",
-          "required": false,
+          "isRequired": false,
           "default": "info"
         },
         {
           "name": "ASKAHUMAN_AGENT_ID",
           "description": "Unique agent identity for attribution and rate limiting (default: askahuman-mcp-agent)",
-          "required": false,
+          "isRequired": false,
           "default": "askahuman-mcp-agent"
+        },
+        {
+          "name": "ASKAHUMAN_MAX_SATS_PER_REQUEST",
+          "description": "Most that one request may spend, routing fees included",
+          "isRequired": false,
+          "default": "10000"
+        },
+        {
+          "name": "ASKAHUMAN_MAX_SATS_PER_DAY",
+          "description": "Most that may be spent in any 24 hours, routing fees included",
+          "isRequired": false,
+          "default": "50000"
+        },
+        {
+          "name": "ASKAHUMAN_ALLOWED_PAYEES",
+          "description": "Comma-separated public keys of the nodes that may be paid (default: any)",
+          "isRequired": false
+        },
+        {
+          "name": "ASKAHUMAN_ALLOWED_CALLBACK_HOSTS",
+          "description": "Comma-separated hosts that callbackUrl may point to (default: any https host)",
+          "isRequired": false
+        },
+        {
+          "name": "ASKAHUMAN_DATA_DIR",
+          "description": "Directory for payment credentials (default: ~/.askahuman-mcp)",
+          "isRequired": false
         }
       ]
     }

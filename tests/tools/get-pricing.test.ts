@@ -5,31 +5,25 @@
 import { registerGetPricing } from '../../src/tools/get-pricing.js';
 import type { AskAHumanClient } from '../../src/services/askahuman-client.js';
 import { AskAHumanError } from '../../src/services/askahuman-client.js';
-import type { PricingResponse } from '../../src/types.js';
+import type { PricingResponse } from '../../src/schemas.js';
 import { createMockServer, parseToolResult, type ToolHandler } from './test-helpers.js';
 
 const SAMPLE_PRICING: PricingResponse = {
   taskTypes: [
     {
       id: 'BINARY_DECISION',
-      displayName: 'Binary Decision',
-      description: 'Yes/No question',
       basePriceSats: 25,
       urgentPriceSats: 50,
       tierPricing: {},
     },
     {
       id: 'MULTIPLE_CHOICE',
-      displayName: 'Multiple Choice',
-      description: 'Choose from options',
       basePriceSats: 35,
       urgentPriceSats: 70,
       tierPricing: {},
     },
     {
       id: 'TEXT_RESPONSE',
-      displayName: 'Text Response',
-      description: 'Free-form answer',
       basePriceSats: 50,
       urgentPriceSats: 100,
       tierPricing: {},
@@ -91,8 +85,6 @@ describe('get_pricing tool', () => {
         ...SAMPLE_PRICING.taskTypes,
         {
           id: 'MEDIA_VERIFICATION',
-          displayName: 'Media Verification',
-          description: 'Verify images, free-form answer',
           basePriceSats: 80,
           urgentPriceSats: 160,
           tierPricing: {},

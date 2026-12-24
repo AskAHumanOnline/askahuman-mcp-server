@@ -6,11 +6,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { AskAHumanClient } from "../services/askahuman-client.js";
+import type { CredentialStore } from "../services/credential-store.js";
+import { PAID_BUT_EXPIRED_MESSAGE } from "./check-verification.js";
 import { VerificationStatus } from "../types.js";
 
 export function registerCancelVerification(
   server: McpServer,
   client: AskAHumanClient,
+  credentialStore: CredentialStore,
 ): void {
   server.tool(
     "cancel_verification",
@@ -19,6 +22,7 @@ export function registerCancelVerification(
       verificationId: z.string().uuid().describe("The verification request ID"),
     },
     async (args) => {
+      credentialStore.markReported(args.verificationId);
       let v;
       try {
         v = await client.getVerification(args.verificationId);
@@ -63,8 +67,7 @@ export function registerCancelVerification(
           message = "Task was already refunded.";
           break;
         case VerificationStatus.EXPIRED:
-          nextStep = "no_refund_needed";
-          message = "Invoice was never paid -- no refund needed.";
+          [nextStep, message] = expiredGuidance(credentialStore, args.verificationId);
           break;
         default:
           nextStep = "wait_for_expiry";
@@ -83,4 +86,19 @@ export function registerCancelVerification(
       return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     },
   );
+}
+
+/** The server reports EXPIRED for every payment it never heard of, so ask our own records. */
+function expiredGuidance(store: CredentialStore, verificationId: string): [nextStep: string, message: string] {
+  let state;
+  try {
+    state = store.find(verificationId)?.state;
+  } catch {
+    state = "PENDING"; // Unreadable, so nothing is certain.
+  }
+  if (state === "PAID") return ["contact_support", PAID_BUT_EXPIRED_MESSAGE];
+  if (state === "PENDING") {
+    return ["check_verification", "The server received no payment in time, but the outcome of the payment is not known here. Call check_verification to find out."];
+  }
+  return ["no_refund_needed", "The server received no payment for this request, and no completed payment is stored here. No refund is needed."];
 }

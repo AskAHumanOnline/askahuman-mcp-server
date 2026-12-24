@@ -23,45 +23,6 @@ export enum TaskType {
   MEDIA_VERIFICATION = 'MEDIA_VERIFICATION',
 }
 
-export interface VerificationResult {
-  answer: string;
-  confidence?: number;
-  verifierTrustLevel?: string;
-}
-
-export interface VerificationResponse {
-  verificationId: string;
-  status: VerificationStatus;
-  result?: VerificationResult;
-  createdAt: string;
-  expiresAt?: string;
-  queueExpiresAt?: string;
-  refundEligible?: boolean;
-  refundDeadline?: string;
-  amountSats?: number;
-  totalInvoiceSats?: number;
-}
-
-export interface TierPricing {
-  verifierPayoutSats: number;
-  platformFeeSats: number;
-  totalSats: number;
-}
-
-export interface TaskTypePricing {
-  id: string;
-  displayName: string;
-  description: string;
-  basePriceSats: number;
-  urgentPriceSats: number;
-  tierPricing: Record<string, TierPricing>;
-}
-
-export interface PricingResponse {
-  taskTypes: TaskTypePricing[];
-  urgentMultiplier: number;
-}
-
 export interface CreateVerificationRequest {
   agentId: string;
   taskType: TaskType;
@@ -81,23 +42,4 @@ export interface PaymentChallenge {
   verificationId: string;
   macaroon: string;
   invoice: string;
-  amountSats: number;
-}
-
-export interface LndPayInvoiceResponse {
-  payment_preimage: string;
-  payment_hash: string;
-  payment_route?: object;
-}
-
-export interface LndAddInvoiceRequest {
-  value: number;
-  memo?: string;
-  expiry?: number;
-}
-
-export interface LndAddInvoiceResponse {
-  payment_request: string;
-  r_hash: string;
-  add_index: string;
 }

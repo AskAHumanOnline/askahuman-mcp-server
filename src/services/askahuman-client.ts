@@ -5,12 +5,16 @@
 
 import type { Config } from '../config.js';
 import type { L402Proof } from './credential-store.js';
-import type {
-  CreateVerificationRequest,
-  PaymentChallenge,
-  PricingResponse,
-  VerificationResponse,
-} from '../types.js';
+import type { CreateVerificationRequest, PaymentChallenge } from '../types.js';
+import {
+  challengeBodySchema,
+  pricingSchema,
+  refundSchema,
+  verificationSchema,
+  type PricingResponse,
+  type VerificationResponse,
+} from '../schemas.js';
+import type { z } from 'zod';
 
 /** Maximum time (ms) to wait for any single API request. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -18,8 +22,8 @@ const REQUEST_TIMEOUT_MS = 30_000;
 /** Maximum acceptable length for macaroon or invoice values. */
 const MAX_CREDENTIAL_LENGTH = 8192;
 
-/** Regex for validating UUID format. */
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Maximum response body size (bytes) accepted from the API. */
+const RESPONSE_SIZE_LIMIT = 1024 * 1024;
 
 export type AskAHumanErrorCode =
   | 'PAYMENT_REQUIRED_UNEXPECTED'
@@ -46,15 +50,6 @@ export class AskAHumanError extends Error {
   }
 
   get body(): string | undefined { return this._body; }
-}
-
-/**
- * Truncate a string to a maximum length, appending an ellipsis if truncated.
- * Used to sanitise response bodies before including in debug logs.
- */
-function sanitiseBody(raw: string, maxLength = 256): string {
-  if (raw.length <= maxLength) return raw;
-  return raw.slice(0, maxLength) + '...[truncated]';
 }
 
 /**
@@ -107,7 +102,6 @@ export class AskAHumanClient {
 
     if (!response.ok) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] GET /api/verify/${id} failed: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         `AskAHuman API error: HTTP ${response.status} (API_ERROR)`,
         'API_ERROR',
@@ -116,7 +110,11 @@ export class AskAHumanClient {
       );
     }
 
-    return (await response.json()) as VerificationResponse;
+    const verification = await this.readJson(response, verificationSchema);
+    if (verification.id && verification.id.toLowerCase() !== id.toLowerCase()) {
+      throw new AskAHumanError('Server returned a different verification than requested', 'API_ERROR', response.status);
+    }
+    return verification;
   }
 
   /**
@@ -134,7 +132,6 @@ export class AskAHumanClient {
 
     if (response.status !== 402) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] POST /api/verify unexpected status: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         `AskAHuman API error: HTTP ${response.status} (PAYMENT_REQUIRED_UNEXPECTED)`,
         'PAYMENT_REQUIRED_UNEXPECTED',
@@ -147,26 +144,14 @@ export class AskAHumanClient {
     const wwwAuth = response.headers.get('WWW-Authenticate') ?? '';
     const credentials = parseWwwAuthenticate(wwwAuth);
 
-    // Also read verification details from the JSON body
-    const responseBody = (await response.json()) as Record<string, unknown>;
-    const verificationId = responseBody.verificationId as string | undefined;
-    const amountSats = responseBody.amountSats as number | undefined;
-    const totalInvoiceSats = responseBody.totalInvoiceSats as
-      | number
-      | undefined;
-
     if (!credentials) {
-      const bodyStr = JSON.stringify(responseBody);
-      console.debug(`[AskAHumanClient] Failed to parse WWW-Authenticate: ${sanitiseBody(bodyStr)}`);
       throw new AskAHumanError(
         'AskAHuman API error: HTTP 402 (API_ERROR) — could not parse L402 credentials from WWW-Authenticate header',
         'API_ERROR',
         402,
-        bodyStr,
       );
     }
 
-    // WARNING-3: Validate credential lengths
     if (credentials.macaroon.length > MAX_CREDENTIAL_LENGTH || credentials.invoice.length > MAX_CREDENTIAL_LENGTH) {
       throw new AskAHumanError(
         'Credential in WWW-Authenticate header exceeds maximum length',
@@ -175,53 +160,31 @@ export class AskAHumanClient {
       );
     }
 
-    if (!verificationId) {
-      const bodyStr = JSON.stringify(responseBody);
-      console.debug(`[AskAHumanClient] Missing verificationId in 402 body: ${sanitiseBody(bodyStr)}`);
-      throw new AskAHumanError(
-        'AskAHuman API error: HTTP 402 (API_ERROR) — missing verificationId in response body',
-        'API_ERROR',
-        402,
-        bodyStr,
-      );
+    // Goes into a header later, next to the preimage, so nothing but base64 may be in it.
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(credentials.macaroon)) {
+      throw new AskAHumanError('The macaroon in the WWW-Authenticate header is not base64', 'API_ERROR', 402);
     }
 
-    // WARNING-2: Validate verificationId is a UUID
-    if (!UUID_REGEX.test(verificationId)) {
-      throw new AskAHumanError(
-        'Server returned invalid verificationId: expected UUID format',
-        'API_ERROR',
-        402,
-      );
-    }
-
-    // WARNING-4: Validate amountSats
-    const rawAmount = totalInvoiceSats ?? amountSats;
-    if (typeof rawAmount !== 'number' || !Number.isFinite(rawAmount) || rawAmount <= 0) {
-      throw new AskAHumanError(
-        'Server returned invalid amountSats in 402 response',
-        'API_ERROR',
-        402,
-      );
-    }
+    // The amounts in the body are ignored on purpose: only the invoice says what would be paid.
+    const { verificationId } = await this.readJson(response, challengeBodySchema);
 
     return {
       verificationId,
       macaroon: credentials.macaroon,
       invoice: credentials.invoice,
-      amountSats: rawAmount,
     };
   }
 
   /**
    * Submit a verification request with L402 authorization (after payment).
-   * Expects 202 Accepted.
+   * Expects 202 Accepted. The response body is not needed: check_verification reads the status.
    */
   async submitVerificationWithL402(
     req: CreateVerificationRequest,
     macaroon: string,
     preimage: string,
-  ): Promise<VerificationResponse> {
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<void> {
     const response = await this.fetch('/api/verify', {
       method: 'POST',
       headers: {
@@ -229,11 +192,10 @@ export class AskAHumanClient {
         Authorization: `L402 ${macaroon}:${preimage}`,
       },
       body: JSON.stringify(req),
-    });
+    }, timeoutMs);
 
     if (response.status === 402) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] L402 submission returned 402: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         'AskAHuman API error: HTTP 402 (PAYMENT_REQUIRED_UNEXPECTED) — payment may not have been recognized',
         'PAYMENT_REQUIRED_UNEXPECTED',
@@ -244,7 +206,6 @@ export class AskAHumanClient {
 
     if (!response.ok) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] L402 submission failed: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         `AskAHuman API error: HTTP ${response.status} (API_ERROR)`,
         'API_ERROR',
@@ -252,8 +213,6 @@ export class AskAHumanClient {
         body,
       );
     }
-
-    return (await response.json()) as VerificationResponse;
   }
 
   /**
@@ -276,7 +235,6 @@ export class AskAHumanClient {
 
     if (!response.ok) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] Refund failed: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         `AskAHuman API error: HTTP ${response.status} (API_ERROR)`,
         'API_ERROR',
@@ -285,7 +243,7 @@ export class AskAHumanClient {
       );
     }
 
-    return { refunded: true };
+    return this.readJson(response, refundSchema);
   }
 
   /**
@@ -296,7 +254,6 @@ export class AskAHumanClient {
 
     if (!response.ok) {
       const body = await this.safeReadBody(response);
-      console.debug(`[AskAHumanClient] GET /api/pricing failed: ${sanitiseBody(body)}`);
       throw new AskAHumanError(
         `AskAHuman API error: HTTP ${response.status} (API_ERROR)`,
         'API_ERROR',
@@ -305,7 +262,7 @@ export class AskAHumanClient {
       );
     }
 
-    return (await response.json()) as PricingResponse;
+    return this.readJson(response, pricingSchema);
   }
 
   /**
@@ -314,12 +271,15 @@ export class AskAHumanClient {
   private async fetch(
     path: string,
     init?: RequestInit,
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
     try {
       return await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        // Requests carry payment credentials, which must not follow a redirect to another host.
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       // Handle timeout specifically
@@ -344,14 +304,46 @@ export class AskAHumanClient {
     }
   }
 
+  /** Parse and validate a response body. The error does not repeat any of its content. */
+  private async readJson<T>(response: Response, schema: z.ZodType<T>): Promise<T> {
+    let body: unknown;
+    try {
+      body = JSON.parse(await readLimited(response));
+    } catch {
+      body = undefined;
+    }
+    const parsed = schema.safeParse(body);
+    if (!parsed.success) {
+      // Only the top-level name comes from our schema; deeper keys can be the server's own text.
+      const fields = new Set(parsed.error.issues.map((issue) => String(issue.path[0] ?? '(body)')));
+      console.debug(`[AskAHumanClient] Unexpected response fields: ${[...fields].join(', ')}`);
+      throw new AskAHumanError('Server returned an unexpected response', 'API_ERROR', response.status);
+    }
+    return parsed.data;
+  }
+
   /**
    * Safely read response body as text, returning empty string on failure.
    */
   private async safeReadBody(response: Response): Promise<string> {
     try {
-      return await response.text();
+      return await readLimited(response);
     } catch {
       return '';
     }
   }
+}
+
+/** Read a body as text, giving up once it exceeds the size limit. */
+async function readLimited(response: Response): Promise<string> {
+  if (!response.body) return '';
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  // Leaving the loop early cancels the download.
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    received += chunk.byteLength;
+    if (received > RESPONSE_SIZE_LIMIT) throw new Error('Response exceeded size limit');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }

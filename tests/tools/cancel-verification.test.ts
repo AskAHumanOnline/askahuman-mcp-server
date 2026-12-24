@@ -6,30 +6,33 @@ import { registerCancelVerification } from '../../src/tools/cancel-verification.
 import type { AskAHumanClient } from '../../src/services/askahuman-client.js';
 import { AskAHumanError } from '../../src/services/askahuman-client.js';
 import { VerificationStatus } from '../../src/types.js';
+import type { CredentialStore } from '../../src/services/credential-store.js';
+import { paymentRecord } from '../helpers.js';
 import { createMockServer, parseToolResult, type ToolHandler } from './test-helpers.js';
 
 function createMockClient(): jest.Mocked<Pick<AskAHumanClient, 'getVerification'>> {
   return { getVerification: jest.fn() };
 }
 
-function setupTool(client: ReturnType<typeof createMockClient>): ToolHandler {
+function setupTool(client: ReturnType<typeof createMockClient>, find: jest.Mock): ToolHandler {
   const { server, getHandler } = createMockServer();
-  registerCancelVerification(server, client as unknown as AskAHumanClient);
+  registerCancelVerification(server, client as unknown as AskAHumanClient, { find, markReported: jest.fn() } as unknown as CredentialStore);
   return getHandler();
 }
 
 describe('cancel_verification tool', () => {
   let client: ReturnType<typeof createMockClient>;
+  let find: jest.Mock;
   let handler: ToolHandler;
 
   beforeEach(() => {
     client = createMockClient();
-    handler = setupTool(client);
+    find = jest.fn();
+    handler = setupTool(client, find);
   });
 
   it('IN_QUEUE -> nextStep: wait_for_expiry', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.IN_QUEUE,
       createdAt: '2026-01-01T00:00:00Z',
       queueExpiresAt: '2026-01-01T04:00:00Z',
@@ -46,7 +49,6 @@ describe('cancel_verification tool', () => {
 
   it('IN_QUEUE without queueExpiresAt uses fallback message', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.IN_QUEUE,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -60,7 +62,6 @@ describe('cancel_verification tool', () => {
 
   it('ASSIGNED -> nextStep: wait_for_expiry with different message', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.ASSIGNED,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -75,7 +76,6 @@ describe('cancel_verification tool', () => {
 
   it('EXPIRED_UNCLAIMED -> nextStep: call_request_refund', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
@@ -92,7 +92,6 @@ describe('cancel_verification tool', () => {
 
   it('COMPLETED -> nextStep: already_completed', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.COMPLETED,
       createdAt: '2026-01-01T00:00:00Z',
       result: { answer: 'yes' },
@@ -107,7 +106,6 @@ describe('cancel_verification tool', () => {
 
   it('REFUNDED -> nextStep: already_refunded', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.REFUNDED,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -120,7 +118,6 @@ describe('cancel_verification tool', () => {
 
   it('EXPIRED -> nextStep: no_refund_needed', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -129,12 +126,23 @@ describe('cancel_verification tool', () => {
     const parsed = parseToolResult(result) as Record<string, unknown>;
 
     expect(parsed.nextStep).toBe('no_refund_needed');
-    expect(parsed.message).toContain('never paid');
+    expect(parsed.message).toContain('no completed payment is stored');
+  });
+
+  it('EXPIRED does not claim that nothing was paid when a payment is stored', async () => {
+    client.getVerification.mockResolvedValue({ status: VerificationStatus.EXPIRED });
+    const nextStep = async () => (parseToolResult(await handler({ verificationId: 'vid-123' })) as { nextStep: string }).nextStep;
+
+    find.mockReturnValue(paymentRecord());
+    await expect(nextStep()).resolves.toBe('contact_support');
+    find.mockReturnValue(paymentRecord({ state: 'PENDING' }));
+    await expect(nextStep()).resolves.toBe('check_verification');
+    find.mockImplementation(() => { throw new Error('damaged'); });
+    await expect(nextStep()).resolves.toBe('check_verification');
   });
 
   it('default status -> nextStep: wait_for_expiry with status message', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.PAYMENT_RECEIVED,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -170,7 +178,6 @@ describe('cancel_verification tool', () => {
 
   it('REFUND_PENDING -> nextStep: refund_in_progress', async () => {
     client.getVerification.mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.REFUND_PENDING,
       createdAt: '2026-01-01T00:00:00Z',
     });

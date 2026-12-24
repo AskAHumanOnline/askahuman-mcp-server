@@ -6,7 +6,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 // The tool handler signature: receives parsed args and returns MCP tool result
-export type ToolHandler = (args: Record<string, unknown>) => Promise<{
+export type ToolHandler = (args: Record<string, unknown>, extra?: { signal: AbortSignal }) => Promise<{
   content: Array<{ type: string; text: string }>;
 }>;
 
@@ -31,7 +31,8 @@ export function createMockServer(): {
     server,
     getHandler: () => {
       if (!capturedHandler) throw new Error('No tool handler was registered');
-      return capturedHandler;
+      const handler = capturedHandler;
+      return (args, extra = { signal: new AbortController().signal }) => handler(args, extra);
     },
   };
 }

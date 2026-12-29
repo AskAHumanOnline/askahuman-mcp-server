@@ -29,7 +29,7 @@ export interface CreateVerificationRequest {
   taskData: {
     question: string;
     context?: string;
-    choices?: string[];
+    options?: string[];
     images?: string[];
   };
   amountSats?: number;

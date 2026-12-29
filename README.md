@@ -93,9 +93,11 @@ The server exposes five tools to AI agents:
 ### Task types
 
 - `BINARY_DECISION` -- Yes/No questions
-- `MULTIPLE_CHOICE` -- Choose from provided options (supply `choices[]`)
+- `MULTIPLE_CHOICE` -- Choose from provided options (supply `choices[]`, 1 to 10)
 - `TEXT_RESPONSE` -- Free-form text answer
 - `MEDIA_VERIFICATION` -- Verify one or more images and get a free-form text answer (supply `images[]` as public **https** URLs, max 8; `choices[]` is not allowed for this type)
+
+Set `urgent: true` to pay the higher urgent price shown by `get_pricing`, plus platform fees. The verifier earns more, but a faster answer is not guaranteed.
 
 ## Quick start
 
@@ -159,7 +161,7 @@ If the Lightning payment takes too long to complete, `ask_human` returns `status
 
 Image URLs must be public **https** links (up to 8). Then poll `check_verification` exactly as above.
 
-**Multiple choice** — supply `choices[]`:
+**Multiple choice** — supply `choices[]` (1 to 10):
 
 ```jsonc
 ask_human({

@@ -154,6 +154,48 @@ describe('ask_human tool', () => {
     expect(mocks.l402Service.authenticate.mock.calls[0][1]).toBe(100);
   });
 
+  it.each([
+    ['urgent without a budget', { urgent: true }, 100],
+    ['urgent with a higher budget', { urgent: true, maxBudgetSats: 150 }, 150],
+    ['a budget only', { maxBudgetSats: 60 }, 60],
+    ['neither', {}, undefined],
+  ])('tells the server to charge more than the base price only when asked to: %s', async (_name, args, expected) => {
+    mockPaidSubmission(mocks);
+    await handler({ ...BASE_ARGS, ...args });
+    expect(mocks.l402Service.authenticate.mock.calls[0][0].maxBudgetSats).toBe(expected);
+  });
+
+  it('rejects an urgent question when the budget does not cover the urgent price', async () => {
+    const result = await handler({ ...BASE_ARGS, urgent: true, maxBudgetSats: 99 });
+    expect(parseToolResult(result)).toMatchObject({ error: 'BUDGET_EXCEEDED' });
+    expect(mocks.l402Service.authenticate).not.toHaveBeenCalled();
+  });
+
+  it('sends up to 10 choices of a MULTIPLE_CHOICE question as options', async () => {
+    mocks.client.getPricing.mockResolvedValue({
+      taskTypes: [{ id: 'MULTIPLE_CHOICE', basePriceSats: 80, urgentPriceSats: 160, tierPricing: {} }],
+      urgentMultiplier: 2.0,
+    });
+    mockPaidSubmission(mocks, 80);
+    const choices = Array.from({ length: 10 }, (_, i) => `c${i}`);
+
+    const result = await handler({ ...BASE_ARGS, taskType: 'MULTIPLE_CHOICE', choices });
+
+    expect(parseToolResult(result)).toMatchObject({ status: 'PENDING', taskType: 'MULTIPLE_CHOICE' });
+    expect(mocks.l402Service.authenticate.mock.calls[0][0].taskData).toEqual({ question: BASE_ARGS.question, options: choices });
+  });
+
+  it.each([
+    ['no choices', undefined],
+    ['an empty list', []],
+    ['more than 10 choices', Array.from({ length: 11 }, (_, i) => `c${i}`)],
+    ['a blank choice', ['a', '  ']],
+  ])('rejects MULTIPLE_CHOICE with %s before asking for a price', async (_name, choices) => {
+    const result = await handler({ ...BASE_ARGS, taskType: 'MULTIPLE_CHOICE', choices });
+    expect(parseToolResult(result)).toMatchObject({ error: 'VALIDATION_ERROR' });
+    expect(mocks.client.getPricing).not.toHaveBeenCalled();
+  });
+
   it('gives the payment a deadline within the tool call timeout of MCP hosts', async () => {
     mockPaidSubmission(mocks);
     await handler(BASE_ARGS);
@@ -257,7 +299,8 @@ describe('ask_human tool', () => {
     expect(authCall.maxBudgetSats).toBe(100);
     expect(authCall.callbackUrl).toBe('https://example.com/cb');
     expect((authCall.taskData as Record<string, unknown>).context).toBe('some context');
-    expect((authCall.taskData as Record<string, unknown>).choices).toEqual(['a', 'b']);
+    expect(authCall.taskData).toMatchObject({ options: ['a', 'b'] });
+    expect(authCall.taskData).not.toHaveProperty('choices');
   });
 
   it('accepts MEDIA_VERIFICATION with images[] and wires them into the request body', async () => {

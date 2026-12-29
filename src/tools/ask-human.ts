@@ -24,10 +24,10 @@ const askHumanShape = {
   question: z.string().min(1).max(2000).describe("The question or task for the human verifier"),
   taskType: z.enum(["BINARY_DECISION", "MULTIPLE_CHOICE", "TEXT_RESPONSE", "MEDIA_VERIFICATION"]).describe("Type of verification task. MEDIA_VERIFICATION verifies the supplied images[] and returns a free-form text answer."),
   context: z.string().max(4000).optional().describe("Additional context to help the verifier"),
-  choices: z.array(z.string().max(500)).max(20).optional().describe("Answer options for MULTIPLE_CHOICE tasks"),
+  choices: z.array(z.string().max(500).refine((c) => c.trim() !== "", { message: "choices must not be blank" })).min(1).max(10).optional().describe("Answer options for MULTIPLE_CHOICE tasks (required there, 1 to 10)"),
   images: z.array(z.string().url().refine((u) => u.startsWith("https://"), { message: "Image URLs must use https" })).min(1).max(8).optional().describe("HTTPS image URLs to verify (required for MEDIA_VERIFICATION). Each must be a public https URL."),
   callbackUrl: z.string().url().max(2048).refine((u) => u.startsWith("https://"), { message: "callbackUrl must use https" }).optional().describe("HTTPS webhook URL for async result delivery"),
-  urgent: z.boolean().optional().default(false).describe("Pay priority rate for faster handling"),
+  urgent: z.boolean().optional().default(false).describe("Pay the higher urgent price listed by get_pricing, plus platform fees. The verifier earns more, but a faster answer is not guaranteed, so only set it when the user asked for it."),
   maxBudgetSats: z.number().int().positive().optional().describe("Leave this out to pay the listed price. If set, the whole amount is offered and spent (platform fees included, Lightning routing fees excluded), so only set it when the user asked to pay more than the listed price. The call is rejected if it is below the listed price or above the operator's spending limit."),
   maxWaitMinutes: z.number().int().min(30).max(1440).optional().default(240).describe("Max minutes before task expires in queue"),
 };
@@ -40,6 +40,10 @@ const askHumanSchema = z.object(askHumanShape)
   .refine(
     (a) => a.taskType !== "MEDIA_VERIFICATION" || (a.images !== undefined && a.images.length > 0),
     { message: "MEDIA_VERIFICATION requires at least one image URL in images[]", path: ["images"] },
+  )
+  .refine(
+    (a) => a.taskType !== "MULTIPLE_CHOICE" || a.choices !== undefined,
+    { message: "MULTIPLE_CHOICE requires choices[]", path: ["choices"] },
   )
   .refine(
     (a) => a.taskType !== "MEDIA_VERIFICATION" || a.choices === undefined,
@@ -88,7 +92,7 @@ export function registerAskHuman(
       const taskData = {
         question: args.question,
         ...(args.context && { context: args.context }),
-        ...(args.choices && { choices: args.choices }),
+        ...(args.choices && { options: args.choices }),
         ...(args.images && { images: args.images }),
       };
 
@@ -162,7 +166,8 @@ export function registerAskHuman(
         taskType,
         taskData,
         amountSats: offer.offerSats,
-        ...(args.maxBudgetSats !== undefined && { maxBudgetSats: offer.offerSats }),
+        // The server charges its base price unless maxBudgetSats asks for more.
+        ...((args.urgent || args.maxBudgetSats !== undefined) && { maxBudgetSats: offer.offerSats }),
         ...(args.maxWaitMinutes !== undefined && { maxWaitMinutes: args.maxWaitMinutes }),
         ...(args.callbackUrl !== undefined && { callbackUrl: args.callbackUrl }),
       };

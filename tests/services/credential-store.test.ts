@@ -1,238 +1,213 @@
-/**
- * Unit tests for CredentialStore.
- */
+/** Unit tests for CredentialStore, against a real temporary directory. */
 
-import { CredentialStore } from '../../src/services/credential-store.js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import fsModule from 'node:fs';
+import {
+  CredentialStore,
+  CredentialStoreError,
+  DailyLimitError,
+  type NewPayment,
+} from '../../src/services/credential-store.js';
+import { PAYMENT_HASH, PREIMAGE, tempDir, VERIFICATION_ID } from '../helpers.js';
+
+const OTHER_ID = '22222222-2222-4333-8444-555555555555';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LIMIT = 1000;
+
+function payment(overrides: Partial<NewPayment> = {}): NewPayment {
+  return {
+    verificationId: VERIFICATION_ID,
+    macaroon: 'mac',
+    paymentHash: PAYMENT_HASH,
+    invoiceExpiresAt: Date.now() + 3_600_000,
+    amountSats: 500,
+    feeSats: 20,
+    apiUrl: 'https://api.example.com',
+    lndUrl: 'https://localhost:8080',
+    fingerprint: 'question',
+    ...overrides,
+  };
+}
 
 describe('CredentialStore', () => {
-  let store: CredentialStore;
+  let dataDir: string;
+  let dir: string;
+  const stores: CredentialStore[] = [];
+  const open = () => {
+    const store = new CredentialStore(dataDir);
+    stores.push(store);
+    return store;
+  };
 
   beforeEach(() => {
-    store = new CredentialStore();
-    jest.restoreAllMocks();
+    dataDir = tempDir();
+    dir = path.join(dataDir, 'credentials');
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
   });
 
   afterEach(() => {
-    store.destroy();
+    stores.splice(0).forEach((store) => store.destroy());
     jest.useRealTimers();
+    jest.restoreAllMocks();
+    fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  describe('set/get/delete', () => {
-    it('stores and retrieves a preimage', () => {
-      store.set('vid-1', 'preimage-abc', 'mac-vid-1');
-      expect(store.get('vid-1')).toBe('preimage-abc');
-    });
+  it('keeps a payment and its credential across a restart', () => {
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    expect(open().find(VERIFICATION_ID)).toMatchObject({ state: 'PENDING', amountSats: 500 });
+    expect(store.getProof(VERIFICATION_ID)).toBeUndefined();
 
-    it('returns undefined for unknown verificationId', () => {
-      expect(store.get('nonexistent')).toBeUndefined();
-    });
-
-    it('deletes a credential', () => {
-      store.set('vid-1', 'preimage-abc', 'mac-vid-1');
-      store.delete('vid-1');
-      expect(store.get('vid-1')).toBeUndefined();
-    });
-
-    it('overwrites existing entry on second set', () => {
-      store.set('vid-1', 'preimage-1', 'mac-vid-1');
-      store.set('vid-1', 'preimage-2', 'mac-vid-1');
-      expect(store.get('vid-1')).toBe('preimage-2');
-    });
-
-    it('delete is safe on nonexistent key', () => {
-      expect(() => store.delete('nonexistent')).not.toThrow();
-    });
+    store.markPaid(VERIFICATION_ID, PREIMAGE, 3);
+    const reopened = open();
+    expect(reopened.find(VERIFICATION_ID)).toMatchObject({ state: 'PAID', feeSats: 3 });
+    expect(reopened.getProof(VERIFICATION_ID)).toEqual({ macaroon: 'mac', preimage: PREIMAGE });
   });
 
-  describe('TTL expiry', () => {
-    it('returns undefined for expired entries', () => {
-      jest.useFakeTimers();
-
-      store.set('vid-1', 'preimage-abc', 'mac-vid-1');
-      expect(store.get('vid-1')).toBe('preimage-abc');
-
-      // Advance past the 10-day TTL
-      const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000 + 1;
-      jest.advanceTimersByTime(TEN_DAYS_MS);
-
-      expect(store.get('vid-1')).toBeUndefined();
-    });
-
-    it('returns value before TTL expires', () => {
-      jest.useFakeTimers();
-
-      store.set('vid-1', 'preimage-abc', 'mac-vid-1');
-
-      // Advance to just before the 10-day TTL
-      const ALMOST_TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000 - 1000;
-      jest.advanceTimersByTime(ALMOST_TEN_DAYS_MS);
-
-      expect(store.get('vid-1')).toBe('preimage-abc');
-    });
+  it('makes the files readable by the owner only', () => {
+    fs.mkdirSync(dir, { mode: 0o755 });
+    open().reserve(payment(), LIMIT);
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(dir)).toEqual([`${VERIFICATION_ID}.json`]);
+    expect(fs.statSync(path.join(dir, `${VERIFICATION_ID}.json`)).mode & 0o777).toBe(0o600);
   });
 
-  describe('background sweep', () => {
-    it('removes expired entries after sweep interval', () => {
-      jest.useFakeTimers();
-      // Create store AFTER enabling fake timers so the interval is captured
-      store.destroy(); // clean up the one from beforeEach
-      store = new CredentialStore();
-
-      store.set('vid-1', 'preimage-1', 'mac-vid-1');
-      store.set('vid-2', 'preimage-2', 'mac-vid-2');
-
-      // Advance past the 10-day TTL — the 1-hour sweep will have fired many times
-      const TEN_DAYS_PLUS = 10 * 24 * 60 * 60 * 1000 + 1;
-      jest.advanceTimersByTime(TEN_DAYS_PLUS);
-
-      // Add a fresh entry to confirm store still works
-      store.set('vid-3', 'preimage-3', 'mac-vid-3');
-      expect(store.get('vid-3')).toBe('preimage-3');
-
-      // The expired entries should have been swept
-      expect(store.get('vid-1')).toBeUndefined();
-      expect(store.get('vid-2')).toBeUndefined();
-    });
-
-    it('does not remove entries that have not yet expired', () => {
-      jest.useFakeTimers();
-      store.destroy();
-      store = new CredentialStore();
-
-      store.set('vid-1', 'preimage-1', 'mac-vid-1');
-
-      // Advance by 1 hour (sweep fires) but entry has 10-day TTL — should survive
-      jest.advanceTimersByTime(60 * 60 * 1000);
-
-      expect(store.get('vid-1')).toBe('preimage-1');
-    });
-
-    it('destroy stops the sweep interval', () => {
-      const clearSpy = jest.spyOn(global, 'clearInterval');
-      store.destroy();
-      expect(clearSpy).toHaveBeenCalled();
-    });
+  it('returns undefined for an unknown verification', () => {
+    expect(open().find(VERIFICATION_ID)).toBeUndefined();
+    expect(open().getProof(VERIFICATION_ID)).toBeUndefined();
   });
 
-  describe('preimage non-enumerability', () => {
-    it('preimage is not exposed via JSON.stringify on internal entries', () => {
-      store.set('vid-1', 'secret-preimage', 'mac-vid-1');
-      // The preimage should be stored as non-enumerable property,
-      // so even if someone serialized the store's internal map, it would not appear
-      const value = store.get('vid-1');
-      expect(value).toBe('secret-preimage');
-
-      // The store itself should not leak preimages through serialization.
-      // Use a replacer to handle the non-serializable interval reference.
-      const serialized = JSON.stringify(store, (_key, value) => {
-        if (typeof value === 'object' && value !== null && value.constructor?.name === 'Timeout') {
-          return '[Timeout]';
-        }
-        return value as unknown;
-      });
-      expect(serialized).not.toContain('secret-preimage');
-    });
+  it('refuses an ID that is not a UUID, so it cannot name another file', () => {
+    expect(() => open().find('../../etc/passwd')).toThrow('Invalid verificationId');
   });
-  describe('getProof', () => {
-    it('returns macaroon and preimage', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      expect(store.getProof('vid-1')).toEqual({ macaroon: 'macaroon-xyz', preimage: 'preimage-abc' });
+
+  it('never replaces the record of an earlier payment', () => {
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    expect(() => store.reserve(payment({ amountSats: 1 }), LIMIT)).toThrow(CredentialStoreError);
+    expect(store.find(VERIFICATION_ID)?.amountSats).toBe(500);
+  });
+
+  it('does not replace a record that another process creates at the same moment', () => {
+    const store = open();
+    const link = fs.linkSync;
+    // The other process wins the race just before this one puts its record in place.
+    const spy = jest.spyOn(fsModule, 'linkSync').mockImplementationOnce((from, to) => {
+      fs.writeFileSync(to, JSON.stringify({ ...payment({ amountSats: 7 }), createdAt: Date.now(), state: 'PENDING' }));
+      link(from, to);
+    });
+    expect(() => store.reserve(payment(), LIMIT)).toThrow('already started');
+    expect(spy).toHaveBeenCalled();
+    expect(store.find(VERIFICATION_ID)?.amountSats).toBe(7);
+    expect(fs.readdirSync(dir)).toHaveLength(1);
+  });
+
+  it('never turns a completed payment into a failed one', () => {
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    store.markPaid(VERIFICATION_ID, PREIMAGE, 1);
+    store.markFailed(VERIFICATION_ID);
+    expect(store.getProof(VERIFICATION_ID)?.preimage).toBe(PREIMAGE);
+  });
+
+  it('finds a payment for the same question until the agent has its ID', () => {
+    const store = open();
+    expect(store.findUnreported('question')).toBeUndefined();
+    store.reserve(payment(), LIMIT);
+    expect(open().findUnreported('question')?.verificationId).toBe(VERIFICATION_ID);
+    expect(store.findUnreported('another question')).toBeUndefined();
+    store.markReported(VERIFICATION_ID);
+    expect(store.findUnreported('question')).toBeUndefined();
+    expect(() => store.markReported(OTHER_ID)).not.toThrow();
+    fs.writeFileSync(path.join(dir, `${VERIFICATION_ID}.json`), 'damaged');
+    expect(() => store.markReported(VERIFICATION_ID)).not.toThrow();
+  });
+
+  it('does not offer a failed or old payment for the same question', () => {
+    jest.useFakeTimers();
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    jest.setSystemTime(Date.now() + DAY_MS + 1);
+    expect(store.findUnreported('question')).toBeUndefined();
+    store.reserve(payment({ verificationId: OTHER_ID }), LIMIT);
+    store.markFailed(OTHER_ID);
+    expect(store.findUnreported('question')).toBeUndefined();
+  });
+
+  it('lists payments until the server has accepted them', () => {
+    const store = open();
+    expect(store.findUnaccepted()).toEqual([]);
+    store.reserve(payment(), LIMIT);
+    expect(store.findUnaccepted()).toHaveLength(1);
+    fs.writeFileSync(path.join(dir, `${OTHER_ID}.json`), 'damaged');
+    expect(store.findUnaccepted()).toHaveLength(1);
+    store.markAccepted(VERIFICATION_ID);
+    expect(store.findUnaccepted()).toEqual([]);
+  });
+
+  describe('24-hour limit', () => {
+    it('counts pending and paid payments of every process, fees included', () => {
+      open().reserve(payment(), LIMIT); // 520
+      const other = open();
+      expect(() => other.reserve(payment({ verificationId: OTHER_ID, feeSats: 0, amountSats: 481 }), LIMIT)).toThrow(DailyLimitError);
+      expect(other.find(OTHER_ID)).toBeUndefined();
+      other.reserve(payment({ verificationId: OTHER_ID, feeSats: 0, amountSats: 480 }), LIMIT);
     });
 
-    it('returns undefined for unknown verificationId', () => {
-      expect(store.getProof('nonexistent')).toBeUndefined();
+    it('does not count failed payments', () => {
+      const store = open();
+      store.reserve(payment(), LIMIT);
+      store.markFailed(VERIFICATION_ID);
+      store.reserve(payment({ verificationId: OTHER_ID, amountSats: 900 }), LIMIT);
     });
 
-    it('returns undefined after delete', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      store.delete('vid-1');
-      expect(store.getProof('vid-1')).toBeUndefined();
-    });
-
-    it('returns undefined for expired entries', () => {
+    it('does not count payments from more than 24 hours ago', () => {
       jest.useFakeTimers();
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-
-      jest.advanceTimersByTime(10 * 24 * 60 * 60 * 1000 + 1);
-
-      expect(store.getProof('vid-1')).toBeUndefined();
+      const store = open();
+      store.reserve(payment(), LIMIT);
+      jest.setSystemTime(Date.now() + DAY_MS + 1);
+      store.reserve(payment({ verificationId: OTHER_ID, amountSats: 900 }), LIMIT);
     });
 
-    it('returns the proof before TTL expires', () => {
-      jest.useFakeTimers();
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-
-      jest.advanceTimersByTime(10 * 24 * 60 * 60 * 1000 - 1000);
-
-      expect(store.getProof('vid-1')).toEqual({ macaroon: 'macaroon-xyz', preimage: 'preimage-abc' });
+    it('refuses to pay when a stored record cannot be read', () => {
+      const store = open();
+      store.reserve(payment(), LIMIT);
+      fs.writeFileSync(path.join(dir, `${VERIFICATION_ID}.json`), '{"half');
+      expect(() => store.reserve(payment({ verificationId: OTHER_ID, amountSats: 1 }), LIMIT)).toThrow('is damaged');
+      expect(store.find(OTHER_ID)).toBeUndefined();
     });
   });
 
-  describe('refund invoice', () => {
-    it('returns undefined before any refund attempt', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      expect(store.getRefundInvoice('vid-1')).toBeUndefined();
-    });
-
-    it('stores and retrieves the refund invoice', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
-      expect(store.getRefundInvoice('vid-1')).toBe('lnbc50n1refund');
-    });
-
-    it('does not disturb the stored proof', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
-      expect(store.getProof('vid-1')).toEqual({ macaroon: 'macaroon-xyz', preimage: 'preimage-abc' });
-      expect(store.get('vid-1')).toBe('preimage-abc');
-    });
-
-    it('is a no-op when no credential exists', () => {
-      store.setRefundInvoice('nonexistent', 'lnbc50n1refund');
-      expect(store.getRefundInvoice('nonexistent')).toBeUndefined();
-    });
-
-    it('is removed together with the credential on delete', () => {
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
-      store.delete('vid-1');
-      expect(store.getRefundInvoice('vid-1')).toBeUndefined();
-    });
-
-    it('returns undefined for expired entries', () => {
-      jest.useFakeTimers();
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
-
-      jest.advanceTimersByTime(10 * 24 * 60 * 60 * 1000 + 1);
-
-      expect(store.getRefundInvoice('vid-1')).toBeUndefined();
-    });
-
-    it('does not resurrect an expired credential', () => {
-      jest.useFakeTimers();
-      store.set('vid-1', 'preimage-abc', 'macaroon-xyz');
-      jest.advanceTimersByTime(10 * 24 * 60 * 60 * 1000 + 1);
-
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
-
-      expect(store.getRefundInvoice('vid-1')).toBeUndefined();
-      expect(store.getProof('vid-1')).toBeUndefined();
-    });
+  it('throws when the directory cannot be used', () => {
+    fs.writeFileSync(dir, 'a file, not a directory');
+    expect(() => open().reserve(payment(), LIMIT)).toThrow(CredentialStoreError);
   });
 
-  describe('secret non-enumerability', () => {
-    it('does not expose macaroon or preimage in the serialized internal entry', () => {
-      store.set('vid-1', 'secret-preimage', 'secret-macaroon');
-      store.setRefundInvoice('vid-1', 'lnbc50n1refund');
+  it('keeps the first refund invoice', () => {
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    expect(store.bindRefundInvoice(VERIFICATION_ID, 'lnbc1')).toBe('lnbc1');
+    expect(open().bindRefundInvoice(VERIFICATION_ID, 'lnbc2')).toBe('lnbc1');
+    store.markReported(VERIFICATION_ID);
+    expect(store.find(VERIFICATION_ID)?.refundInvoice).toBe('lnbc1');
+    expect(fs.readFileSync(path.join(dir, `${VERIFICATION_ID}.json`), 'utf8')).not.toContain('lnbc1');
+  });
 
-      const internal = (store as unknown as { store: Map<string, object> }).store.get('vid-1');
-      const serialized = JSON.stringify(internal);
+  it('removes records after 10 days, and stale temporary files', () => {
+    jest.useFakeTimers();
+    const store = open();
+    store.reserve(payment(), LIMIT);
+    store.bindRefundInvoice(VERIFICATION_ID, 'lnbc1');
+    fs.writeFileSync(path.join(dir, 'left.tmp'), 'secret');
+    fs.writeFileSync(path.join(dir, `${OTHER_ID}.json`), 'damaged');
 
-      expect(serialized).not.toContain('secret-preimage');
-      expect(serialized).not.toContain('secret-macaroon');
-      expect(Object.keys(internal as object)).not.toContain('_preimage');
-      expect(Object.keys(internal as object)).not.toContain('_macaroon');
-    });
+    jest.setSystemTime(Date.now() + 9 * DAY_MS);
+    expect(store.find(VERIFICATION_ID)).toBeDefined();
+    jest.setSystemTime(Date.now() + 2 * DAY_MS);
+    expect(store.find(VERIFICATION_ID)).toBeUndefined();
+    open();
+    // A damaged record is left for the operator to look at.
+    expect(fs.readdirSync(dir)).toEqual([`${OTHER_ID}.json`]);
   });
 });

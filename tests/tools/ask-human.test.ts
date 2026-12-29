@@ -8,24 +8,16 @@
  */
 
 import { registerAskHuman } from '../../src/tools/ask-human.js';
-import { L402Credentials, L402Service } from '../../src/services/l402-service.js';
+import { L402Credentials, type L402Service, PaymentRefusedError } from '../../src/services/l402-service.js';
 import type { AskAHumanClient } from '../../src/services/askahuman-client.js';
-import type { CredentialStore } from '../../src/services/credential-store.js';
 import type { Config } from '../../src/config.js';
-import { VerificationStatus } from '../../src/types.js';
+import { paymentRecord, testConfig, VERIFICATION_ID } from '../helpers.js';
 import { createMockServer, parseToolResult, type ToolHandler } from './test-helpers.js';
-
-const TEST_CONFIG: Config = {
-  askahumanApiUrl: 'https://api.example.com',
-  lndRestUrl: 'https://localhost:8080',
-  lndMacaroonHex: 'deadbeef',
-  logLevel: 'info',
-  agentId: 'test-agent',
-};
 
 function createMocks() {
   const l402Service = {
     authenticate: jest.fn(),
+    findUnreported: jest.fn(),
   } as unknown as jest.Mocked<L402Service>;
 
   const client = {
@@ -34,23 +26,16 @@ function createMocks() {
     getPricing: jest.fn(),
   } as unknown as jest.Mocked<AskAHumanClient>;
 
-  const credentialStore = {
-    set: jest.fn(),
-    get: jest.fn(),
-    delete: jest.fn(),
-  } as unknown as jest.Mocked<CredentialStore>;
-
-  return { l402Service, client, credentialStore };
+  return { l402Service, client };
 }
 
-function setupTool(mocks: ReturnType<typeof createMocks>): ToolHandler {
+function setupTool(mocks: ReturnType<typeof createMocks>, config: Partial<Config> = {}): ToolHandler {
   const { server, getHandler } = createMockServer();
   registerAskHuman(
     server,
-    TEST_CONFIG,
+    testConfig(config),
     mocks.l402Service,
     mocks.client,
-    mocks.credentialStore,
   );
   return getHandler();
 }
@@ -63,14 +48,13 @@ const BASE_ARGS = {
 };
 
 /** Wire up authenticate + submit so the handler reaches its PENDING return. */
-function mockPaidSubmission(mocks: ReturnType<typeof createMocks>, preimage = 'preimage-hex') {
-  const creds = new L402Credentials('mac', preimage, 'vid-123');
-  (mocks.l402Service.authenticate as jest.Mock).mockResolvedValue(creds);
-  (mocks.client.submitVerificationWithL402 as jest.Mock).mockResolvedValue({
-    verificationId: 'vid-123',
-    status: VerificationStatus.PAYMENT_RECEIVED,
-    createdAt: '2026-01-01T00:00:00Z',
+function mockPaidSubmission(mocks: ReturnType<typeof createMocks>, amountSats = 50, verificationId = 'vid-123') {
+  mocks.l402Service.authenticate.mockResolvedValue({
+    status: 'PAID',
+    credentials: new L402Credentials('mac', 'preimage-hex', verificationId),
+    amountSats,
   });
+  mocks.client.submitVerificationWithL402.mockResolvedValue(undefined);
 }
 
 describe('ask_human tool', () => {
@@ -83,8 +67,6 @@ describe('ask_human tool', () => {
       taskTypes: [
         {
           id: 'BINARY_DECISION',
-          displayName: 'Binary Decision',
-          description: 'Yes/no question',
           basePriceSats: 50,
           urgentPriceSats: 100,
           tierPricing: {},
@@ -106,8 +88,26 @@ describe('ask_human tool', () => {
     expect(parsed.taskType).toBe('BINARY_DECISION');
     expect(parsed.amountPaidSats).toBe(50);
 
-    // Credential (preimage + macaroon) cached for later check_verification / refund
-    expect(mocks.credentialStore.set).toHaveBeenCalledWith('vid-123', 'preimage-hex', 'mac');
+    expect(mocks.client.submitVerificationWithL402).toHaveBeenCalledWith(
+      expect.anything(), 'mac', 'preimage-hex', expect.any(Number),
+    );
+    expect(JSON.stringify(parsed)).not.toContain('preimage-hex');
+  });
+
+  it.each([
+    ['PAID', 'PENDING'],
+    ['PENDING', 'PAYMENT_PENDING'],
+  ] as const)('returns an earlier %s payment that was never reported instead of paying again', async (state, status) => {
+    mocks.l402Service.findUnreported.mockReturnValue(paymentRecord({ state }));
+    const parsed = parseToolResult(await handler(BASE_ARGS));
+    expect(parsed).toMatchObject({ status, resumed: true, verificationId: VERIFICATION_ID });
+    expect(mocks.l402Service.authenticate).not.toHaveBeenCalled();
+  });
+
+  it('pays nothing when the stored payments cannot be read', async () => {
+    mocks.l402Service.findUnreported.mockImplementation(() => { throw new Error('damaged'); });
+    expect(parseToolResult(await handler(BASE_ARGS))).toMatchObject({ error: 'CREDENTIAL_STORE_UNAVAILABLE' });
+    expect(mocks.l402Service.authenticate).not.toHaveBeenCalled();
   });
 
   it('returns UNKNOWN_TASK_TYPE when the server does not price the task type', async () => {
@@ -133,7 +133,7 @@ describe('ask_human tool', () => {
   });
 
   it('uses maxBudgetSats as the offer when above the server price', async () => {
-    mockPaidSubmission(mocks);
+    mockPaidSubmission(mocks, 120);
 
     const result = await handler({ ...BASE_ARGS, maxBudgetSats: 120 });
     const parsed = parseToolResult(result) as Record<string, unknown>;
@@ -144,13 +144,62 @@ describe('ask_human tool', () => {
     expect(authCall.maxBudgetSats).toBe(120);
   });
 
-  it('charges the urgent price when urgent is set', async () => {
-    mockPaidSubmission(mocks);
+  it('accepts an invoice up to the urgent price and reports what was really paid', async () => {
+    mockPaidSubmission(mocks, 90);
 
     const result = await handler({ ...BASE_ARGS, urgent: true });
     const parsed = parseToolResult(result) as Record<string, unknown>;
 
-    expect(parsed.amountPaidSats).toBe(100);
+    expect(parsed.amountPaidSats).toBe(90);
+    expect(mocks.l402Service.authenticate.mock.calls[0][1]).toBe(100);
+  });
+
+  it('gives the payment a deadline within the tool call timeout of MCP hosts', async () => {
+    mockPaidSubmission(mocks);
+    await handler(BASE_ARGS);
+    expect(mocks.l402Service.authenticate.mock.calls[0][2]).toBeLessThanOrEqual(Date.now() + 45_000);
+  });
+
+  it('returns SPEND_LIMIT_EXCEEDED without contacting the server when the budget is above the operator limit', async () => {
+    const result = await setupTool(mocks, { maxSatsPerRequest: 100 })({ ...BASE_ARGS, maxBudgetSats: 101 });
+    expect(parseToolResult(result)).toMatchObject({ error: 'SPEND_LIMIT_EXCEEDED' });
+    expect(mocks.l402Service.authenticate).not.toHaveBeenCalled();
+  });
+
+  it('tells the agent not to ask again while the payment is pending', async () => {
+    mocks.l402Service.authenticate.mockResolvedValue({ status: 'PENDING', verificationId: 'vid-123' });
+
+    const parsed = parseToolResult(await handler(BASE_ARGS)) as Record<string, unknown>;
+
+    expect(parsed).toMatchObject({ status: 'PAYMENT_PENDING', verificationId: 'vid-123' });
+    expect(parsed.message).toContain('Do NOT call ask_human again');
+    expect(mocks.client.submitVerificationWithL402).not.toHaveBeenCalled();
+  });
+
+  it('passes on why a payment was refused', async () => {
+    mocks.l402Service.authenticate.mockRejectedValue(new PaymentRefusedError('INVOICE_REJECTED', 'wrong invoice'));
+
+    const parsed = parseToolResult(await handler(BASE_ARGS)) as Record<string, unknown>;
+
+    expect(parsed.error).toBe('INVOICE_REJECTED');
+    expect(parsed.message).toContain('nothing was paid: wrong invoice');
+  });
+
+  it('rejects an http:// callbackUrl', async () => {
+    const result = await handler({ ...BASE_ARGS, callbackUrl: 'http://example.com/cb' });
+    expect(parseToolResult(result)).toMatchObject({ error: 'VALIDATION_ERROR' });
+  });
+
+  it('restricts callbackUrl to the allowed hosts', async () => {
+    mockPaidSubmission(mocks);
+    const restricted = setupTool(mocks, { allowedCallbackHosts: ['hooks.example.com'] });
+
+    const refused = await restricted({ ...BASE_ARGS, callbackUrl: 'https://hooks.example.com.evil.test/cb' });
+    expect(parseToolResult(refused)).toMatchObject({ error: 'VALIDATION_ERROR' });
+    expect(mocks.l402Service.authenticate).not.toHaveBeenCalled();
+
+    const accepted = await restricted({ ...BASE_ARGS, callbackUrl: 'https://HOOKS.example.com/cb' });
+    expect(parseToolResult(accepted)).toMatchObject({ status: 'PENDING' });
   });
 
   it('returns PRICING_FAILED when pricing lookup throws', async () => {
@@ -177,9 +226,7 @@ describe('ask_human tool', () => {
   });
 
   it('returns SUBMISSION_FAILED when L402 submission fails after payment', async () => {
-    const creds = new L402Credentials('mac', 'pre', 'vid-123');
-
-    (mocks.l402Service.authenticate as jest.Mock).mockResolvedValue(creds);
+    mockPaidSubmission(mocks);
     (mocks.client.submitVerificationWithL402 as jest.Mock).mockRejectedValue(
       new Error('server error'),
     );
@@ -228,13 +275,7 @@ describe('ask_human tool', () => {
       urgentMultiplier: 2.0,
     });
 
-    const creds = new L402Credentials('mac', 'pre', 'vid-media');
-    (mocks.l402Service.authenticate as jest.Mock).mockResolvedValue(creds);
-    (mocks.client.submitVerificationWithL402 as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-media',
-      status: VerificationStatus.PAYMENT_RECEIVED,
-      createdAt: '2026-01-01T00:00:00Z',
-    });
+    mockPaidSubmission(mocks, 80, 'vid-media');
 
     const images = ['https://example.com/a.jpg', 'https://example.com/b.png'];
     const result = await handler({

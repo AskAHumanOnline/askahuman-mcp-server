@@ -1,487 +1,286 @@
-/**
- * Unit tests for LightningService.
- * Uses a real HTTP server on localhost to mock LND responses,
- * since native ESM modules (node:http/https) cannot be spied on with jest.spyOn.
- */
+/** Unit tests for LightningService, against a local HTTP server that plays LND. */
 
-import { LightningService, PaymentError } from '../../src/services/lightning-service.js';
-import type { Config } from '../../src/config.js';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
-import * as os from 'node:os';
+import type { AddressInfo } from 'node:net';
 import * as path from 'node:path';
+import { LightningService, PaymentError } from '../../src/services/lightning-service.js';
+import { PAYEE, PAYMENT_HASH, PREIMAGE, tempDir, testConfig } from '../helpers.js';
 
-let mockServer: http.Server;
-let serverPort: number;
+const OPTIONS = { paymentHash: PAYMENT_HASH, feeLimitSats: 10, timeoutMs: 1_000 };
+const SUCCEEDED = { result: { status: 'SUCCEEDED', payment_preimage: PREIMAGE, fee_msat: '1500' } };
+const IN_FLIGHT = { result: { status: 'IN_FLIGHT', payment_preimage: '0'.repeat(64) } };
+const NOT_FOUND = { error: { code: 5, message: "payment isn't initiated" } };
 
-function createTestConfig(port: number): Config {
-  return {
-    askahumanApiUrl: 'https://api.example.com',
-    lndRestUrl: `http://127.0.0.1:${port}`,
-    lndMacaroonHex: 'deadbeefcafe',
-    logLevel: 'info',
-    agentId: 'test-agent',
-  };
+interface Call { method?: string; url: string; body: string; headers: http.IncomingHttpHeaders }
+type Handler = (res: http.ServerResponse, call: Call) => void;
+
+let server: http.Server | undefined;
+let calls: Call[];
+
+const json = (body: unknown, status = 200): Handler => (res) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body) + '\n');
+};
+const hangUp: Handler = (res) => { res.destroy(); };
+
+async function listen(instance: http.Server): Promise<number> {
+  server = instance;
+  await new Promise<void>((resolve) => instance.listen(0, '127.0.0.1', resolve));
+  return (instance.address() as AddressInfo).port;
 }
 
-/** Start a mock HTTP server that responds to LND API paths. */
-function startMockServer(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
-): Promise<number> {
-  return new Promise((resolve) => {
-    mockServer = http.createServer(handler);
-    mockServer.listen(0, '127.0.0.1', () => {
-      const addr = mockServer.address() as { port: number };
-      resolve(addr.port);
-    });
-  });
-}
-
-function stopMockServer(): Promise<void> {
-  return new Promise((resolve) => {
-    if (mockServer) {
-      mockServer.close(() => resolve());
-    } else {
-      resolve();
-    }
-  });
+/** Start an LND whose answers are chosen by the start of the request path. */
+async function lnd(routes: Record<string, Handler>): Promise<LightningService> {
+  const port = await listen(
+    http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        const call = { method: req.method, url: req.url ?? '', body, headers: req.headers };
+        calls.push(call);
+        const route = Object.keys(routes).find((prefix) => call.url.startsWith(prefix));
+        if (route) routes[route](res, call);
+        else json({ code: 12, message: 'unexpected call' }, 501)(res, call);
+      });
+    }),
+  );
+  return new LightningService(testConfig({ lndRestUrl: `http://127.0.0.1:${port}` }));
 }
 
 beforeEach(() => {
-  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  calls = [];
   jest.spyOn(console, 'debug').mockImplementation(() => {});
+  jest.spyOn(console, 'error').mockImplementation(() => {});
 });
 
 afterEach(async () => {
-  await stopMockServer();
   jest.restoreAllMocks();
+  const running = server;
+  server = undefined;
+  running?.closeAllConnections();
+  await new Promise<void>((resolve) => (running ? running.close(() => resolve()) : resolve()));
 });
 
-describe('LightningService', () => {
-  describe('payInvoice', () => {
-    it('decodes base64 preimage to hex correctly', async () => {
-      const preimageBytes = Buffer.alloc(32, 0xab);
-      const preimageBase64 = preimageBytes.toString('base64');
-      const paymentHashBase64 = Buffer.alloc(32, 0xcd).toString('base64');
+describe('decodeInvoice', () => {
+  const payReq = { destination: PAYEE.toUpperCase(), payment_hash: PAYMENT_HASH, num_msat: '800001', timestamp: '1700000000', expiry: '3600' };
 
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: preimageBase64,
-          payment_hash: paymentHashBase64,
-        }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      const result = await service.payInvoice('lnbc100n1...');
-
-      expect(result.preimage).toBe(preimageBytes.toString('hex'));
-      expect(result.paymentHash).toBe(Buffer.alloc(32, 0xcd).toString('hex'));
+  it('asks LND and rounds the amount up', async () => {
+    const service = await lnd({ '/v1/payreq/lnbc8u1abc': json(payReq) });
+    await expect(service.decodeInvoice('lnbc8u1abc')).resolves.toEqual({
+      paymentHash: PAYMENT_HASH,
+      amountSats: 801,
+      payee: PAYEE,
+      expiresAt: 1_700_003_600_000,
     });
+    expect(calls[0].headers['grpc-metadata-macaroon']).toBe('deadbeef');
+  });
 
-    it('throws PaymentError when preimage is empty', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: '',
-          payment_hash: Buffer.alloc(32).toString('base64'),
-        }));
-      });
+  it('refuses text that could change the request path', async () => {
+    const service = await lnd({});
+    await expect(service.decodeInvoice('lnbc1/../../v1/invoices')).rejects.toThrow('Not a BOLT11 invoice');
+    expect(calls).toHaveLength(0);
+  });
 
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toThrow(PaymentError);
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-      });
+  it('fails when LND rejects the invoice, for example for another network', async () => {
+    const service = await lnd({ '/v1/payreq': json({ code: 2, message: 'invoice not for current active network' }, 500) });
+    await expect(service.decodeInvoice('lntb1abc')).rejects.toThrow(PaymentError);
+  });
+
+  it.each(['30', '31'])('refuses an AMP invoice (feature bit %s)', async (bit) => {
+    const service = await lnd({ '/v1/payreq': json({ ...payReq, features: { 9: {}, [bit]: { name: 'amp' } } }) });
+    await expect(service.decodeInvoice('lnbc1abc')).rejects.toThrow('AMP');
+  });
+
+  it('fails when a field is missing', async () => {
+    const service = await lnd({ '/v1/payreq': json({ ...payReq, payment_hash: undefined }) });
+    await expect(service.decodeInvoice('lnbc1abc')).rejects.toThrow('unexpected response');
+  });
+});
+
+describe('payInvoice', () => {
+  it('pays through the router with a fee limit', async () => {
+    const service = await lnd({ '/v2/router/send': json(SUCCEEDED) });
+    await expect(service.payInvoice('lnbc1', { ...OPTIONS, timeoutMs: 20_000 })).resolves.toEqual({
+      status: 'SUCCEEDED',
+      preimage: PREIMAGE,
+      feeSats: 2,
     });
-
-    it('throws PaymentError when preimage is wrong length', async () => {
-      const shortPreimage = Buffer.alloc(16, 0xab).toString('base64');
-
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: shortPreimage,
-          payment_hash: Buffer.alloc(32).toString('base64'),
-        }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('expected 32 bytes'),
-      });
-    });
-
-    it('maps INSUFFICIENT_BALANCE error from LND', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'insufficient local balance' }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'INSUFFICIENT_BALANCE',
-      });
-    });
-
-    it('maps NO_ROUTE error from LND', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unable to find a path' }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'NO_ROUTE',
-      });
-    });
-
-    it('sends Grpc-Metadata-Macaroon header', async () => {
-      let receivedMacaroon: string | undefined;
-      const preimageBytes = Buffer.alloc(32, 0xab);
-
-      serverPort = await startMockServer((req, res) => {
-        receivedMacaroon = req.headers['grpc-metadata-macaroon'] as string;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: preimageBytes.toString('base64'),
-          payment_hash: Buffer.alloc(32).toString('base64'),
-        }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await service.payInvoice('lnbc100n1...');
-
-      expect(receivedMacaroon).toBe('deadbeefcafe');
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0].body)).toEqual({
+      payment_request: 'lnbc1',
+      fee_limit_sat: '10',
+      timeout_seconds: 15,
+      no_inflight_updates: true,
     });
   });
 
-  describe('createInvoice', () => {
-    it('sends correct body and returns bolt11 + rHash', async () => {
-      const rHashBase64 = Buffer.alloc(32, 0xff).toString('base64');
-      let receivedBody = '';
-
-      serverPort = await startMockServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on('data', (chunk: Buffer) => chunks.push(chunk));
-        req.on('end', () => {
-          receivedBody = Buffer.concat(chunks).toString();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            payment_request: 'lnbc500n1...',
-            r_hash: rHashBase64,
-            add_index: '42',
-          }));
-        });
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      const result = await service.createInvoice(500, 'test memo');
-
-      expect(result.bolt11).toBe('lnbc500n1...');
-      expect(result.rHash).toBe(Buffer.alloc(32, 0xff).toString('hex'));
-
-      const parsed = JSON.parse(receivedBody) as { value: string; memo: string };
-      expect(parsed.value).toBe('500');
-      expect(parsed.memo).toBe('test memo');
+  it('reads updates that are split over several chunks', async () => {
+    const service = await lnd({
+      '/v2/router/send': (res) => {
+        const text = `${JSON.stringify(IN_FLIGHT)}\n${JSON.stringify(SUCCEEDED)}\n`;
+        res.write(text.slice(0, 20));
+        setTimeout(() => res.write(text.slice(20, 120)), 10);
+        setTimeout(() => res.end(text.slice(120)), 20);
+      },
     });
-
-    it('omits memo when not provided', async () => {
-      let receivedBody = '';
-
-      serverPort = await startMockServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on('data', (chunk: Buffer) => chunks.push(chunk));
-        req.on('end', () => {
-          receivedBody = Buffer.concat(chunks).toString();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            payment_request: 'lnbc100n1...',
-            r_hash: Buffer.alloc(32).toString('base64'),
-            add_index: '1',
-          }));
-        });
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await service.createInvoice(100);
-
-      const parsed = JSON.parse(receivedBody) as Record<string, unknown>;
-      expect(parsed.value).toBe('100');
-      expect(parsed).not.toHaveProperty('memo');
-    });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'SUCCEEDED' });
   });
 
-  describe('createInvoice expiry', () => {
-    async function invoiceBody(call: (service: LightningService) => Promise<unknown>): Promise<Record<string, unknown>> {
-      let receivedBody = '';
-      serverPort = await startMockServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on('data', (chunk: Buffer) => chunks.push(chunk));
-        req.on('end', () => {
-          receivedBody = Buffer.concat(chunks).toString();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            payment_request: 'lnbc100n1...',
-            r_hash: Buffer.alloc(32).toString('base64'),
-            add_index: '1',
-          }));
-        });
-      });
-      await call(new LightningService(createTestConfig(serverPort)));
-      return JSON.parse(receivedBody) as Record<string, unknown>;
-    }
-
-    it('sends expiry as a string when given', async () => {
-      const body = await invoiceBody((s) => s.createInvoice(100, 'memo', 691200));
-      expect(body.expiry).toBe('691200');
-      expect(body.value).toBe('100');
-    });
-
-    it('omits expiry when not given', async () => {
-      const body = await invoiceBody((s) => s.createInvoice(100, 'memo'));
-      expect(body).not.toHaveProperty('expiry');
-    });
+  it.each([
+    ['FAILURE_REASON_NO_ROUTE', 'NO_ROUTE'],
+    ['FAILURE_REASON_INSUFFICIENT_BALANCE', 'INSUFFICIENT_BALANCE'],
+    ['FAILURE_REASON_TIMEOUT', 'PAYMENT_FAILED'],
+  ])('reports %s as a final failure', async (failure_reason, code) => {
+    const service = await lnd({ '/v2/router/send': json({ result: { status: 'FAILED', failure_reason } }) });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'FAILED', code });
   });
 
-  describe('constructor', () => {
-    it('warns about plaintext http:// LND URL', () => {
-      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
-      new LightningService(createTestConfig(8080));
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('http://'));
-    });
+  it('does not accept a success without the matching preimage', async () => {
+    const service = await lnd({ '/v2/router/send': json({ result: { status: 'SUCCEEDED', payment_preimage: '08'.repeat(32) } }) });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toEqual({ status: 'PENDING', seen: true });
   });
 
-  describe('sanitiseLndBody', () => {
-    it('redacts sensitive fields in error logs', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: 'secret_preimage_value',
-          error: 'some error',
-        }));
-      });
-
-      const debugSpy = jest.spyOn(console, 'debug').mockImplementation(() => {});
-      const service = new LightningService(createTestConfig(serverPort));
-
-      await expect(service.payInvoice('lnbc...')).rejects.toThrow(PaymentError);
-
-      const logCalls = debugSpy.mock.calls.flat().join(' ');
-      expect(logCalls).toContain('[REDACTED]');
-      expect(logCalls).not.toContain('secret_preimage_value');
-    });
+  it('fails when nothing listens, because nothing can have been sent', async () => {
+    const service = await lnd({});
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'FAILED' });
   });
 
-  describe('error handling', () => {
-    it('throws PaymentError on unparseable JSON response', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end('not json at all');
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('parse'),
-      });
-    });
-
-    it('throws PaymentError on connection refused', async () => {
-      // Use a port that nothing is listening on
-      const service = new LightningService(createTestConfig(1));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toThrow(PaymentError);
-    });
-
-    it('throws PaymentError when response exceeds size limit (payInvoice)', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        // Send a response larger than 1 MB
-        const chunk = Buffer.alloc(512 * 1024, 'x');
-        res.write(chunk);
-        res.write(chunk);
-        res.write(chunk); // 1.5 MB total
-        res.end();
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('size limit'),
-      });
-    });
-
-    it('throws PaymentError when response exceeds size limit (createInvoice)', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        const chunk = Buffer.alloc(512 * 1024, 'x');
-        res.write(chunk);
-        res.write(chunk);
-        res.write(chunk);
-        res.end();
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.createInvoice(100)).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('size limit'),
-      });
-    });
-
-    it('throws PaymentError on request timeout (payInvoice)', async () => {
-      serverPort = await startMockServer((_req, _res) => {
-        // Never respond — let the timeout fire
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('timed out'),
-      });
-    }, 35_000);
-
-    it('throws PaymentError on request timeout (createInvoice)', async () => {
-      serverPort = await startMockServer((_req, _res) => {
-        // Never respond — let the timeout fire
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.createInvoice(100)).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('timed out'),
-      });
-    }, 35_000);
-
-    it('handles missing statusCode in LND error response', async () => {
-      serverPort = await startMockServer((_req, res) => {
-        // Force a response with no status code by writing raw HTTP
-        // Instead, use a status code 0 scenario — most reliable is a non-2xx code
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'generic failure' }));
-      });
-
-      const service = new LightningService(createTestConfig(serverPort));
-      await expect(service.payInvoice('lnbc100n1...')).rejects.toMatchObject({
-        code: 'PAYMENT_FAILED',
-        message: expect.stringContaining('HTTP 500'),
-      });
-    });
+  it.each<[string, Handler]>([
+    ['a dropped connection', hangUp],
+    ['a proxy error', (res) => { res.writeHead(502); res.end('Bad gateway'); }],
+    ['an unavailable gateway', json({ code: 14, message: 'transport is closing' }, 503)],
+    ['an unreadable response', (res) => res.end('<html>\n')],
+  ])('stays pending after %s when LND does not know the payment yet', async (_name, send) => {
+    const service = await lnd({ '/v2/router/send': send, '/v2/router/track': json(NOT_FOUND, 404) });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toEqual({ status: 'PENDING' });
+    expect(calls.filter((call) => call.url === '/v2/router/send')).toHaveLength(1);
   });
 
-  describe('TLS configuration', () => {
-    let httpsServer: https.Server | undefined;
-
-    afterEach(async () => {
-      if (httpsServer) {
-        await new Promise<void>((resolve) => httpsServer!.close(() => resolve()));
-        httpsServer = undefined;
-      }
+  it('stays pending when the payment outlasts the deadline', async () => {
+    const service = await lnd({
+      // Regular updates must not extend the deadline.
+      '/v2/router/send': (res) => {
+        const timer = setInterval(() => res.write(JSON.stringify(IN_FLIGHT) + '\n'), 20);
+        res.on('close', () => clearInterval(timer));
+      },
+      '/v2/router/track': json(IN_FLIGHT),
     });
+    await expect(service.payInvoice('lnbc1', { ...OPTIONS, timeoutMs: 200 })).resolves.toEqual({ status: 'PENDING', seen: true });
+  });
 
-    it('reads TLS cert file and creates HTTPS agent when lndTlsCertPath is set', () => {
-      // Write a fake cert to a temp file
-      const tmpDir = os.tmpdir();
-      const certPath = path.join(tmpDir, 'test-lnd-tls.cert');
-      fs.writeFileSync(certPath, '-----BEGIN CERTIFICATE-----\nfakecert\n-----END CERTIFICATE-----\n');
+  it('finds the outcome by lookup after a dropped connection', async () => {
+    const service = await lnd({ '/v2/router/send': hangUp, '/v2/router/track': json(SUCCEEDED) });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'SUCCEEDED' });
+  });
 
-      try {
-        const config: Config = {
-          askahumanApiUrl: 'https://api.example.com',
-          lndRestUrl: 'https://127.0.0.1:8080',
-          lndMacaroonHex: 'deadbeefcafe',
-          lndTlsCertPath: certPath,
-          logLevel: 'info',
-          agentId: 'test-agent',
-        };
+  it('stays pending when the lookup fails too', async () => {
+    const service = await lnd({ '/v2/router/send': hangUp, '/v2/router/track': hangUp });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toEqual({ status: 'PENDING' });
+  });
 
-        // Should not throw — successfully reads cert and creates agent
-        const service = new LightningService(config);
-        expect(service).toBeDefined();
-      } finally {
-        fs.unlinkSync(certPath);
-      }
+  it('fails when LND refuses the request and has no payment', async () => {
+    const service = await lnd({
+      '/v2/router/send': json({ error: { code: 2, message: 'invoice expired' } }, 500),
+      '/v2/router/track': json(NOT_FOUND, 404),
     });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'FAILED' });
+  });
 
-    it('does not create HTTPS agent when lndTlsCertPath is not set', () => {
-      const config: Config = {
-        askahumanApiUrl: 'https://api.example.com',
-        lndRestUrl: 'https://127.0.0.1:8080',
-        lndMacaroonHex: 'deadbeefcafe',
-        logLevel: 'info',
-        agentId: 'test-agent',
-      };
+  it('fails at once when the macaroon does not allow payments', async () => {
+    const service = await lnd({ '/v2/router/send': json({ code: 2, message: 'permission denied' }, 500) });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'FAILED' });
+    expect(calls).toHaveLength(1);
+  });
 
-      // Should not throw
-      const service = new LightningService(config);
-      expect(service).toBeDefined();
+  it('follows the existing payment when LND says it already exists', async () => {
+    const service = await lnd({
+      '/v2/router/send': json({ error: { code: 6, message: 'payment is in transition' } }, 409),
+      '/v2/router/track': json(IN_FLIGHT),
     });
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toEqual({ status: 'PENDING', seen: true });
+  });
+});
 
-    it('makes HTTPS requests with custom TLS cert and receives valid response', async () => {
-      // Generate a self-signed certificate for the test server
-      const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
-        modulusLength: 2048,
-      });
-
-      // Create a minimal self-signed cert using Node's createCertificate isn't available,
-      // so we use the openssl-like approach with node:crypto (Node 20+)
-      // For simplicity, use generateCertificate if available, otherwise skip
-      const tmpDir = os.tmpdir();
-      const certPath = path.join(tmpDir, 'test-lnd-selfsigned.pem');
-      const keyPath = path.join(tmpDir, 'test-lnd-key.pem');
-
-      // Use child_process to generate a self-signed cert
-      const { execSync } = await import('node:child_process');
-      try {
-        execSync(
-          `openssl req -x509 -newkey rsa:2048 -keyout "${keyPath}" -out "${certPath}" ` +
-          `-days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" 2>/dev/null`,
-        );
-      } catch {
-        // openssl not available — skip test
-        return;
-      }
-
-      const cert = fs.readFileSync(certPath);
-      const key = fs.readFileSync(keyPath);
-
-      const preimageBytes = Buffer.alloc(32, 0xab);
-
-      httpsServer = https.createServer({ key, cert }, (_req, res) => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          payment_preimage: preimageBytes.toString('base64'),
-          payment_hash: Buffer.alloc(32, 0xcd).toString('base64'),
-        }));
-      });
-
-      const port = await new Promise<number>((resolve) => {
-        httpsServer!.listen(0, '127.0.0.1', () => {
-          const addr = httpsServer!.address() as { port: number };
-          resolve(addr.port);
-        });
-      });
-
-      const config: Config = {
-        askahumanApiUrl: 'https://api.example.com',
-        lndRestUrl: `https://127.0.0.1:${port}`,
-        lndMacaroonHex: 'deadbeefcafe',
-        lndTlsCertPath: certPath,
-        logLevel: 'info',
-        agentId: 'test-agent',
-      };
-
-      const service = new LightningService(config);
-      const result = await service.payInvoice('lnbc100n1...');
-
-      expect(result.preimage).toBe(preimageBytes.toString('hex'));
-      expect(result.paymentHash).toBe(Buffer.alloc(32, 0xcd).toString('hex'));
-
-      // Clean up temp files
-      fs.unlinkSync(certPath);
-      fs.unlinkSync(keyPath);
+describe('lookupPayment', () => {
+  it('sends the hash as URL-safe base64 and uses the first update', async () => {
+    const service = await lnd({
+      '/v2/router/track/': (res) => { res.write(JSON.stringify(IN_FLIGHT) + '\n'); }, // Stays open, as LND does.
     });
+    await expect(service.lookupPayment('fb'.repeat(32))).resolves.toEqual({ status: 'PENDING', seen: true });
+    const sent = calls[0].url.slice('/v2/router/track/'.length);
+    expect(sent).toMatch(/^[A-Za-z0-9_-]{43}=$/);
+    expect(Buffer.from(sent, 'base64url').toString('hex')).toBe('fb'.repeat(32));
+  });
+
+  it('reports an unknown payment', async () => {
+    const service = await lnd({ '/v2/router/track/': json(NOT_FOUND, 404) });
+    await expect(service.lookupPayment(PAYMENT_HASH)).resolves.toEqual({ status: 'NOT_FOUND' });
+  });
+
+  it('throws on any other error', async () => {
+    const service = await lnd({ '/v2/router/track/': json({ code: 2, message: 'permission denied' }, 500) });
+    await expect(service.lookupPayment(PAYMENT_HASH)).rejects.toThrow(PaymentError);
+  });
+});
+
+describe('createInvoice', () => {
+  it('creates an invoice with memo and expiry', async () => {
+    const service = await lnd({
+      '/v1/invoices': json({ payment_request: 'lnbc50n1', r_hash: Buffer.alloc(32, 0xab).toString('base64') }),
+    });
+    await expect(service.createInvoice(50, 'refund', 691_200)).resolves.toEqual({ bolt11: 'lnbc50n1', rHash: 'ab'.repeat(32) });
+    expect(JSON.parse(calls[0].body)).toEqual({ value: '50', memo: 'refund', expiry: '691200' });
+  });
+
+  it('omits memo and expiry when they are not given', async () => {
+    const service = await lnd({ '/v1/invoices': json({ payment_request: 'lnbc50n1', r_hash: '' }) });
+    await service.createInvoice(50);
+    expect(JSON.parse(calls[0].body)).toEqual({ value: '50' });
+  });
+
+  it('refuses an oversized response', async () => {
+    const service = await lnd({ '/v1/invoices': (res) => { res.end('x'.repeat(1024 * 1024 + 1)); } });
+    await expect(service.createInvoice(50)).rejects.toThrow('exceeded size limit');
+  });
+
+  it('keeps the LND error text out of the error message', async () => {
+    const service = await lnd({ '/v1/invoices': json({ code: 2, message: 'secret detail' }, 500) });
+    const error = await service.createInvoice(50).catch((e: Error) => e);
+    expect((error as Error).message).not.toContain('secret detail');
+  });
+});
+
+describe('TLS', () => {
+  let dir: string;
+  let certPath: string;
+  let port: number;
+
+  beforeEach(async () => {
+    dir = tempDir();
+    certPath = path.join(dir, 'tls.cert');
+    const keyPath = path.join(dir, 'tls.key');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-keyout', keyPath, '-out', certPath, '-days', '1',
+      '-nodes', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+    port = await listen(
+      https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (_req, res) => {
+        res.end(JSON.stringify(SUCCEEDED));
+      }),
+    );
+  });
+
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('trusts the configured certificate', async () => {
+    const service = new LightningService(testConfig({ lndRestUrl: `https://127.0.0.1:${port}`, lndTlsCertPath: certPath }));
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'SUCCEEDED' });
+  });
+
+  it('sends nothing to a server with an unknown certificate', async () => {
+    const service = new LightningService(testConfig({ lndRestUrl: `https://127.0.0.1:${port}` }));
+    await expect(service.payInvoice('lnbc1', OPTIONS)).resolves.toMatchObject({ status: 'FAILED' });
   });
 });

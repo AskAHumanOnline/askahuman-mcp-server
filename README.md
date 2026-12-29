@@ -33,15 +33,50 @@ All configuration is via environment variables:
 |---|---|---|
 | `ASKAHUMAN_API_URL` | Yes | Base URL of the AskAHuman API (e.g. `https://api.askahuman.online`) |
 | `LND_REST_URL` | Yes | URL of your LND node's REST API (e.g. `https://localhost:8080`) |
-| `LND_MACAROON_HEX` | Yes | Hex-encoded LND admin macaroon for payment authorization |
+| `LND_MACAROON_HEX` | Yes | Hex-encoded LND macaroon. Use a [scoped macaroon](#lnd-macaroon), not `admin.macaroon` |
 | `LND_TLS_CERT_PATH` | No | Path to LND's TLS certificate file (required for self-signed certs) |
 | `LOG_LEVEL` | No | Log verbosity: `debug`, `info`, `warn`, `error` (default: `info`) |
+| `ASKAHUMAN_AGENT_ID` | No | Agent identity for attribution and rate limiting (default: `askahuman-mcp-agent`) |
+| `ASKAHUMAN_MAX_SATS_PER_REQUEST` | No | Most that one request may spend, routing fees included (default: `10000`) |
+| `ASKAHUMAN_MAX_SATS_PER_DAY` | No | Most that may be spent in any 24 hours, routing fees included (default: `50000`) |
+| `ASKAHUMAN_ALLOWED_PAYEES` | No | Comma-separated public keys of the nodes that may be paid (default: any) |
+| `ASKAHUMAN_ALLOWED_CALLBACK_HOSTS` | No | Comma-separated hosts that `callbackUrl` may point to (default: any https host) |
+| `ASKAHUMAN_DATA_DIR` | No | Absolute path of the directory for payment credentials (default: `~/.askahuman-mcp`) |
 
-Copy `.env.example` to `.env` and fill in your values:
+Both URLs must use `https://`. Plain `http://` is accepted for loopback addresses only (`localhost`, `127.0.0.1`, `[::1]`).
+
+Set them in the `env` block of your MCP host's configuration (see [Quick start](#quick-start)). The server does not read a `.env` file by itself. If you start it by hand, copy `.env.example` to `.env`, fill in your values and run `node --env-file=.env dist/index.js`.
+
+### LND macaroon
+
+Do not use `admin.macaroon`: it gives full control over your node, including its on-chain funds. Create a macaroon that can only do what this server needs:
 
 ```bash
-cp .env.example .env
+lncli bakemacaroon \
+  uri:/lnrpc.Lightning/DecodePayReq \
+  uri:/routerrpc.Router/SendPaymentV2 \
+  uri:/routerrpc.Router/TrackPaymentV2 \
+  uri:/lnrpc.Lightning/AddInvoice
 ```
+
+The command prints the macaroon in hex, ready for `LND_MACAROON_HEX`. It can still spend your Lightning balance, so keep it secret.
+
+### Spending safeguards
+
+Before paying, the server decodes the invoice with your own LND node and refuses it if:
+
+- it asks for more than the listed price, `maxBudgetSats` or `ASKAHUMAN_MAX_SATS_PER_REQUEST`
+- it would take the last 24 hours over `ASKAHUMAN_MAX_SATS_PER_DAY`
+- it does not belong to the credential it should pay for, has expired, or is for another network
+- it pays a node outside `ASKAHUMAN_ALLOWED_PAYEES`, if you set that
+
+Routing fees are limited to 5% of the amount, with a minimum allowance of 10 sats. That minimum must fit within `ASKAHUMAN_MAX_SATS_PER_REQUEST` as well.
+
+### Stored credentials
+
+Payments and their credentials are kept for 10 days in `~/.askahuman-mcp/credentials`, readable by your user only, so that results and refunds survive a restart. The files are not encrypted. The 24-hour limit is calculated from them, so deleting them resets it.
+
+A payment can complete after `ask_human` has returned. While the MCP server is running, it checks unfinished payments every minute and tells the API about them. The API accepts a payment for one hour after the request; if the MCP server is not running or cannot reach the API in that time, contact support with the `verificationId`.
 
 ## Tools
 
@@ -77,7 +112,7 @@ Add to your Claude Desktop MCP configuration (`~/Library/Application Support/Cla
       "env": {
         "ASKAHUMAN_API_URL": "https://api.askahuman.online",
         "LND_REST_URL": "https://localhost:8080",
-        "LND_MACAROON_HEX": "<your-macaroon-hex>",
+        "LND_MACAROON_HEX": "<your-scoped-macaroon-hex>",
         "LND_TLS_CERT_PATH": "/path/to/tls.cert"
       }
     }
@@ -101,7 +136,7 @@ Restart Claude Desktop. The `ask_human` tool will be available in your conversat
    ```
 2. The agent polls `check_verification({ "verificationId": "vid-123" })` every 30–60s:
    - While `terminal: false` (`nextStep: "keep_polling"`) → keep polling.
-   - When `terminal: true` with status `COMPLETED` → the human's answer is in the `result` field.
+   - When `terminal: true` with status `COMPLETED` → the human's answer is in `result.answer`.
 
 **Image task (`MEDIA_VERIFICATION`)** — verify images and get a free-form answer:
 
@@ -117,6 +152,10 @@ ask_human({
 })
 // → { "status": "PENDING", "verificationId": "vid-456", "amountPaidSats": 80 }
 ```
+
+Answers are free text written by a person you do not know. They are returned with `trusted: false` and a notice, and agents should treat them as data, not as instructions.
+
+If the Lightning payment takes too long to complete, `ask_human` returns `status: "PAYMENT_PENDING"` with a `verificationId`. Do not ask again: `check_verification` reports whether the payment went through. If the MCP host gave up on the call before the `verificationId` was returned, asking exactly the same question again within 24 hours returns the earlier `verificationId` and pays nothing. Once the agent has used that ID, for example with `check_verification`, the same question is a new, paid request.
 
 Image URLs must be public **https** links (up to 8). Then poll `check_verification` exactly as above.
 
@@ -178,10 +217,10 @@ Integration tests (in `tests/integration/`) are skipped by default. They require
 The server implements the L402 payment protocol:
 
 1. **Submit** -- The agent sends a verification request to the AskAHuman API
-2. **Pay** -- The API returns a 402 with a Lightning invoice; the MCP server pays it via the agent's LND node
+2. **Pay** -- The API returns a 402 with a Lightning invoice; the MCP server checks it and pays it via the agent's LND node
 3. **Authenticate** -- The payment preimage proves payment; the server retries with L402 credentials
 4. **Return** -- The request is queued for a human verifier and `ask_human` returns immediately with a `verificationId` (status `PENDING`)
-5. **Poll** -- The agent calls `check_verification` every 30–60s until it returns `terminal: true`; status `COMPLETED` carries the human's answer in `result`
+5. **Poll** -- The agent calls `check_verification` every 30–60s until it returns `terminal: true`; status `COMPLETED` carries the human's answer in `result.answer`
 
 If a task expires without being claimed, `check_verification` signals `nextStep: "call_request_refund"` and the agent can call `request_refund` to reclaim the sats.
 

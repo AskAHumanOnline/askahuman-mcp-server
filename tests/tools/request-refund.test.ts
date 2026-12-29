@@ -9,6 +9,8 @@ import type { LightningService } from '../../src/services/lightning-service.js';
 import { PaymentError } from '../../src/services/lightning-service.js';
 import type { CredentialStore } from '../../src/services/credential-store.js';
 import { VerificationStatus } from '../../src/types.js';
+import type { L402Service } from '../../src/services/l402-service.js';
+import { paymentRecord } from '../helpers.js';
 import { createMockServer, parseToolResult, type ToolHandler } from './test-helpers.js';
 
 function createMocks() {
@@ -22,14 +24,16 @@ function createMocks() {
   } as unknown as jest.Mocked<LightningService>;
 
   const credentialStore = {
-    get: jest.fn(),
     getProof: jest.fn().mockReturnValue({ macaroon: 'mac', preimage: 'pre' }),
-    getRefundInvoice: jest.fn().mockReturnValue(undefined),
-    setRefundInvoice: jest.fn(),
-    delete: jest.fn(),
+    markReported: jest.fn(),
+    bindRefundInvoice: jest.fn((_id: string, bolt11: string) => bolt11),
   } as unknown as jest.Mocked<CredentialStore>;
 
-  return { client, lightning, credentialStore };
+  const l402Service = {
+    resolvePayment: jest.fn().mockResolvedValue({ payment: paymentRecord(), lookupFailed: false }),
+  } as unknown as jest.Mocked<L402Service>;
+
+  return { client, lightning, credentialStore, l402Service };
 }
 
 function setupTool(mocks: ReturnType<typeof createMocks>): ToolHandler {
@@ -39,6 +43,7 @@ function setupTool(mocks: ReturnType<typeof createMocks>): ToolHandler {
     mocks.client as unknown as AskAHumanClient,
     mocks.lightning as unknown as LightningService,
     mocks.credentialStore as unknown as CredentialStore,
+    mocks.l402Service as unknown as L402Service,
   );
   return getHandler();
 }
@@ -54,14 +59,13 @@ describe('request_refund tool', () => {
 
   it('happy path: confirms EXPIRED_UNCLAIMED, creates invoice, submits refund, keeps credential', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('stored-preimage-hex');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'stored-preimage-hex' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...',
@@ -77,20 +81,15 @@ describe('request_refund tool', () => {
     expect(parsed.refundedAmountSats).toBe(50);
 
     // Verify preimage was retrieved from store and passed to requestRefund
-    expect(mocks.credentialStore.get).toHaveBeenCalledWith('vid-123');
     expect(mocks.client.requestRefund).toHaveBeenCalledWith(
       'vid-123',
       'lnbc50n1refund...',
       'stored-preimage-hex',
     );
-
-    // Credential is kept until TTL so check_verification can still reach REFUNDED
-    expect(mocks.credentialStore.delete).not.toHaveBeenCalled();
   });
 
   it('returns NOT_ELIGIBLE if status is not EXPIRED_UNCLAIMED', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.COMPLETED,
       createdAt: '2026-01-01T00:00:00Z',
     });
@@ -105,7 +104,6 @@ describe('request_refund tool', () => {
 
   it('returns REFUND_WINDOW_EXPIRED when refundEligible is false', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: false,
@@ -119,34 +117,32 @@ describe('request_refund tool', () => {
     expect(parsed.failureReason).toContain('REFUND_WINDOW_EXPIRED');
   });
 
-  it('returns CREDENTIAL_EXPIRED if preimage not in store', async () => {
+  it('returns CREDENTIAL_MISSING if preimage not in store', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue(undefined);
+    mocks.l402Service.resolvePayment.mockResolvedValue({ lookupFailed: false });
 
     const result = await handler({ verificationId: 'vid-123' });
     const parsed = parseToolResult(result) as Record<string, unknown>;
 
     expect(parsed.status).toBe('REFUND_FAILED');
-    expect(parsed.failureReason).toContain('CREDENTIAL_EXPIRED');
+    expect(parsed.failureReason).toContain('CREDENTIAL_MISSING');
   });
 
   it('returns REFUND_FAILED when createInvoice fails', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockRejectedValue(
       new PaymentError('LND connection error', 'PAYMENT_FAILED'),
@@ -161,14 +157,13 @@ describe('request_refund tool', () => {
 
   it('maps 410 backend error to REFUND_WINDOW_EXPIRED', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...', rHash: 'hash',
@@ -187,14 +182,13 @@ describe('request_refund tool', () => {
 
   it('maps 400/409 backend error to NOT_ELIGIBLE', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...', rHash: 'hash',
@@ -211,57 +205,45 @@ describe('request_refund tool', () => {
     expect(parsed.failureReason).toContain('NOT_ELIGIBLE');
   });
 
-  it('does not delete credential on refund failure', async () => {
+  it('refunds the amount that was paid, whatever the server reports', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
-      createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
-      totalInvoiceSats: 50,
+      totalInvoiceSats: 1,
     });
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ amountSats: 818 }), lookupFailed: false });
+    (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({ bolt11: 'lnbc818', rHash: 'hash' });
+    (mocks.client.requestRefund as jest.Mock).mockResolvedValue({ refunded: true });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    const parsed = parseToolResult(await handler({ verificationId: 'vid-123' }));
 
-    (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
-      bolt11: 'lnbc50n1refund...', rHash: 'hash',
-    });
-
-    (mocks.client.requestRefund as jest.Mock).mockRejectedValue(
-      new AskAHumanError('server error', 'API_ERROR', 500),
-    );
-
-    await handler({ verificationId: 'vid-123' });
-    expect(mocks.credentialStore.delete).not.toHaveBeenCalled();
+    expect(parsed).toMatchObject({ status: 'REFUNDED', refundedAmountSats: 818 });
+    expect((mocks.lightning.createInvoice as jest.Mock).mock.calls[0][0]).toBe(818);
   });
 
-  it('returns REFUND_FAILED when totalInvoiceSats is missing', async () => {
+  it('does not ask for a refund when the refund invoice cannot be stored', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
-      createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
-      // No totalInvoiceSats
     });
+    (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({ bolt11: 'lnbc50', rHash: 'hash' });
+    mocks.credentialStore.bindRefundInvoice.mockImplementation(() => { throw new Error('disk full'); });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    const parsed = parseToolResult(await handler({ verificationId: 'vid-123' }));
 
-    const result = await handler({ verificationId: 'vid-123' });
-    const parsed = parseToolResult(result) as Record<string, unknown>;
-
-    expect(parsed.status).toBe('REFUND_FAILED');
-    expect(parsed.failureReason).toContain('totalInvoiceSats');
+    expect(parsed).toMatchObject({ status: 'REFUND_FAILED', failureReason: expect.stringContaining('disk full') });
+    expect(mocks.client.requestRefund).not.toHaveBeenCalled();
   });
 
   it('maps generic error from requestRefund as PAYMENT_FAILED', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...', rHash: 'hash',
@@ -281,14 +263,13 @@ describe('request_refund tool', () => {
 
   it('handles non-Error thrown object in requestRefund', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...', rHash: 'hash',
@@ -305,14 +286,13 @@ describe('request_refund tool', () => {
 
   it('handles refundResult.refunded being false', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockResolvedValue({
       bolt11: 'lnbc50n1refund...', rHash: 'hash',
@@ -329,14 +309,13 @@ describe('request_refund tool', () => {
 
   it('handles non-PaymentError from createInvoice', async () => {
     (mocks.client.getVerification as jest.Mock).mockResolvedValue({
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
       totalInvoiceSats: 50,
     });
 
-    (mocks.credentialStore.get as jest.Mock).mockReturnValue('preimage');
+    mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'preimage' }), lookupFailed: false });
 
     (mocks.lightning.createInvoice as jest.Mock).mockRejectedValue(
       new Error('generic error'),
@@ -363,7 +342,6 @@ describe('request_refund tool', () => {
 
   describe('refund invoice lifecycle', () => {
     const EXPIRED = {
-      verificationId: 'vid-123',
       status: VerificationStatus.EXPIRED_UNCLAIMED,
       createdAt: '2026-01-01T00:00:00Z',
       refundEligible: true,
@@ -373,15 +351,13 @@ describe('request_refund tool', () => {
     /** Back the mocked store's invoice accessors with real state so retries behave like production. */
     function statefulInvoiceStore(): void {
       let stored: string | undefined;
-      (mocks.credentialStore.getRefundInvoice as jest.Mock).mockImplementation(() => stored);
-      (mocks.credentialStore.setRefundInvoice as jest.Mock).mockImplementation((_id: string, b: string) => {
-        stored = b;
-      });
+      mocks.l402Service.resolvePayment.mockImplementation(async () => ({ payment: paymentRecord({ refundInvoice: stored }), lookupFailed: false }));
+      mocks.credentialStore.bindRefundInvoice.mockImplementation((_id, bolt11) => (stored ??= bolt11));
     }
 
     beforeEach(() => {
       (mocks.client.getVerification as jest.Mock).mockResolvedValue(EXPIRED);
-      (mocks.credentialStore.get as jest.Mock).mockReturnValue('stored-preimage');
+      mocks.l402Service.resolvePayment.mockResolvedValue({ payment: paymentRecord({ preimage: 'stored-preimage' }), lookupFailed: false });
     });
 
     it('first attempt creates the invoice with an 8-day expiry and stores it', async () => {
@@ -391,7 +367,7 @@ describe('request_refund tool', () => {
       await handler({ verificationId: 'vid-123' });
 
       expect(mocks.lightning.createInvoice).toHaveBeenCalledWith(50, 'AskAHuman refund', 691200);
-      expect(mocks.credentialStore.setRefundInvoice).toHaveBeenCalledWith('vid-123', 'lnbc50n1first');
+      expect(mocks.credentialStore.bindRefundInvoice).toHaveBeenCalledWith('vid-123', 'lnbc50n1first');
       expect(mocks.client.requestRefund).toHaveBeenCalledWith('vid-123', 'lnbc50n1first', 'stored-preimage');
     });
 
@@ -413,9 +389,6 @@ describe('request_refund tool', () => {
 
       const first = parseToolResult(await handler({ verificationId: 'vid-123' })) as Record<string, unknown>;
       expect(first.status).toBe('REFUND_FAILED');
-      // Invoice survives the failed attempt; credential is not deleted
-      expect(mocks.credentialStore.delete).not.toHaveBeenCalled();
-      expect(mocks.credentialStore.getRefundInvoice('vid-123')).toBe('lnbc50n1first');
 
       const second = parseToolResult(await handler({ verificationId: 'vid-123' })) as Record<string, unknown>;
       expect(second.status).toBe('REFUNDED');
@@ -425,7 +398,6 @@ describe('request_refund tool', () => {
       expect(calls).toHaveLength(2);
       expect(calls[0][1]).toBe('lnbc50n1first');
       expect(calls[1][1]).toBe('lnbc50n1first');
-      expect(mocks.credentialStore.delete).not.toHaveBeenCalled();
     });
 
     it('does not store an invoice when createInvoice fails', async () => {
@@ -433,7 +405,7 @@ describe('request_refund tool', () => {
 
       await handler({ verificationId: 'vid-123' });
 
-      expect(mocks.credentialStore.setRefundInvoice).not.toHaveBeenCalled();
+      expect(mocks.credentialStore.bindRefundInvoice).not.toHaveBeenCalled();
       expect(mocks.client.requestRefund).not.toHaveBeenCalled();
     });
 

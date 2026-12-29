@@ -9,7 +9,8 @@ import type { AskAHumanClient } from "../services/askahuman-client.js";
 import { AskAHumanError } from "../services/askahuman-client.js";
 import type { LightningService } from "../services/lightning-service.js";
 import { PaymentError } from "../services/lightning-service.js";
-import type { CredentialStore } from "../services/credential-store.js";
+import type { CredentialStore, PaymentRecord } from "../services/credential-store.js";
+import type { L402Service } from "../services/l402-service.js";
 import { VerificationStatus } from "../types.js";
 
 /**
@@ -46,6 +47,7 @@ export function registerRequestRefund(
   client: AskAHumanClient,
   lightning: LightningService,
   credentialStore: CredentialStore,
+  l402Service: L402Service,
 ): void {
   // Verifications with a refund call currently running. Two overlapping calls would each create a
   // refund invoice, and the backend binds the refund to whichever it sees first; fail the second fast.
@@ -70,10 +72,13 @@ export function registerRequestRefund(
 
   async function handleRefund(verificationId: string) {
     const args = { verificationId };
-    // Confirm refund eligibility by checking current status (owner view: includes the invoice total)
+    credentialStore.markReported(verificationId);
+    // Confirm refund eligibility by checking current status
+    let payment: PaymentRecord | undefined;
     let v;
     try {
-      v = await client.getVerification(args.verificationId, credentialStore.getProof(args.verificationId));
+      ({ payment } = await l402Service.resolvePayment(args.verificationId));
+      v = await client.getVerification(args.verificationId, payment && credentialStore.getProof(args.verificationId));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return {
@@ -111,33 +116,21 @@ export function registerRequestRefund(
       };
     }
 
-    // Look up the preimage from the credential store (never exposed to the agent)
-    const preimage = credentialStore.get(args.verificationId);
-    if (!preimage) {
+    // The stored payment holds the preimage (never exposed to the agent) and the amount that was paid.
+    if (payment?.state !== "PAID" || !payment.preimage) {
       return {
         content: [{ type: "text" as const, text: JSON.stringify({
           status: "REFUND_FAILED",
-          failureReason: "CREDENTIAL_EXPIRED: payment credential not found in server memory. This may happen if the server was restarted since the original payment. Contact support with your verificationId.",
+          failureReason: "CREDENTIAL_MISSING: no completed payment is stored for this verification. This may happen if it was paid from another machine or with another data directory. Contact support with your verificationId.",
         }) }],
       };
     }
-
-    // Determine refund amount — must use totalInvoiceSats (the full amount paid by the agent).
-    // amountSats is the verifier payout, not the total invoice; using it would shortchange the refund.
-    const refundAmountSats = v.totalInvoiceSats;
-    if (!refundAmountSats || refundAmountSats <= 0) {
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify({
-          status: "REFUND_FAILED",
-          failureReason: "Could not determine refund amount: totalInvoiceSats missing from verification response",
-        }) }],
-      };
-    }
+    const { preimage, amountSats: refundAmountSats } = payment;
 
     // Reuse the refund invoice from an earlier attempt: the backend binds the refund to the first
     // invoice's payment hash, so a retry with a fresh invoice is refused (409 REFUND_INVOICE_MISMATCH).
     // Only a first attempt creates an invoice on the agent's LND node.
-    let refundInvoice = credentialStore.getRefundInvoice(args.verificationId);
+    let refundInvoice = payment.refundInvoice;
     try {
       if (!refundInvoice) {
         const invoice = await lightning.createInvoice(
@@ -145,8 +138,8 @@ export function registerRequestRefund(
           "AskAHuman refund",
           REFUND_INVOICE_EXPIRY_SECONDS,
         );
-        refundInvoice = invoice.bolt11;
-        credentialStore.setRefundInvoice(args.verificationId, refundInvoice);
+        // Stored before it is sent, so that a crash in between cannot lead to a second invoice.
+        refundInvoice = credentialStore.bindRefundInvoice(args.verificationId, invoice.bolt11);
       }
     } catch (error) {
       const reason = error instanceof PaymentError
